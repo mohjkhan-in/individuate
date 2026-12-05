@@ -346,7 +346,7 @@ class GeneratorTrainer:
         os.replace(tmp, path)
 
     def _load_ckpt(self, path: str) -> int:
-        ckpt = torch.load(path, map_location=self.device)
+        ckpt = torch.load(path, map_location=self.device, weights_only=False)
         self.model.context.load_state_dict(ckpt["context"])
         if "opt" in ckpt:
             self.opt.load_state_dict(ckpt["opt"])

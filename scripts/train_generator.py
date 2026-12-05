@@ -186,7 +186,7 @@ def main() -> None:
             out.loss.backward()
             w_opt.step()
             if it % 50 == 0:
-                print(f"[warmup {it:4d}] lm_loss={float(out.loss):.3f}")
+                print(f"[warmup {it:4d}] lm_loss={float(out.loss.detach().item()):.3f}")
         model.eval()
 
     trainer = GeneratorTrainer(

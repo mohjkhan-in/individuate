@@ -272,7 +272,7 @@ def load_generator(path: str, device: str = "cpu") -> "IndividuateNet":
     checkpoint (which additionally carries optimiser/step state).
     """
     device = _safe_device(device)
-    ckpt = torch.load(path, map_location=device)
+    ckpt = torch.load(path, map_location=device, weights_only=False)
     cfg = GeneratorConfig(**ckpt["gen_cfg"])
     model = IndividuateNet(cfg).to(device)
     model.context.load_state_dict(ckpt["context"])
