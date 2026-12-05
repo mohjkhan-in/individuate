@@ -346,12 +346,35 @@ class GeneratorTrainer:
         os.replace(tmp, path)
 
     def _load_ckpt(self, path: str) -> int:
-        ckpt = torch.load(path, map_location=self.device, weights_only=False)
-        self.model.context.load_state_dict(ckpt["context"])
-        if "opt" in ckpt:
-            self.opt.load_state_dict(ckpt["opt"])
-        self._baseline = ckpt.get("baseline", 0.0)
-        return int(ckpt.get("step", 0))
+        import os
+        import pickle
+
+        try:
+            ckpt = torch.load(path, map_location=self.device, weights_only=False)
+            if not isinstance(ckpt, dict) or "context" not in ckpt:
+                raise ValueError("checkpoint lacks context state")
+            self.model.context.load_state_dict(ckpt["context"])
+            if "opt" in ckpt:
+                self.opt.load_state_dict(ckpt["opt"])
+            self._baseline = ckpt.get("baseline", 0.0)
+            return int(ckpt.get("step", 0))
+        except (pickle.UnpicklingError, EOFError, OSError, RuntimeError,
+                KeyError, AttributeError, ValueError, TypeError) as exc:
+            corrupt = path + ".corrupt"
+            try:
+                if os.path.exists(corrupt):
+                    os.remove(corrupt)
+                os.replace(path, corrupt)
+                location = f"; backed up at {corrupt}"
+            except OSError:
+                try:
+                    os.remove(path)
+                    location = "; removed corrupt checkpoint"
+                except OSError:
+                    location = "; leaving corrupt checkpoint in place"
+            self._baseline = 0.0
+            print(f"[resume] invalid checkpoint at {path}: {exc}{location}; restarting at step 0")
+            return 0
 
 
 def train_generator(model, reward, encode_text, data_iter, cfg: TrainConfig, device="cpu"):
