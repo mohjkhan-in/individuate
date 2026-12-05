@@ -34,6 +34,14 @@ def main() -> None:
     from individuatenet.train.train_generator import GeneratorTrainer, TrainConfig
 
     device = cfg.get("device", "cpu")
+    if isinstance(device, str) and device.startswith("cuda"):
+        try:
+            if not torch.cuda.is_available():
+                raise RuntimeError("torch.cuda.is_available() returned False")
+            torch.empty(1, device=device)
+        except Exception as exc:
+            print(f"[device] CUDA unavailable ({exc}); falling back to cpu")
+            device = "cpu"
     encoders = FrozenEncoders(
         backbone=cfg.encoders.backbone,
         pretrained=cfg.encoders.pretrained,
