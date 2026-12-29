@@ -72,23 +72,14 @@ def _modal_attr(imgs, keys):
 
 
 def run_real(args) -> dict:
-    """E1 on real data: text-only enrolment vs image probes, per caption source.
-
-    Uses the frozen encoders (open_clip on the cluster; deterministic hashing
-    fallback offline). The learned ``generated`` source needs a trained
-    IndividuateNet checkpoint and is added once training (items 5-6) is done.
-    """
+    """E1 on real data, repeated over identity-disjoint open-set splits."""
     from individuatenet.utils import load_config
     from individuatenet.data.real import load_dataset
     from individuatenet.data.captions import build_captions, _ATTR_PHRASES
     from individuatenet.models.encoders import FrozenEncoders
 
     cfg = load_config(args.config)
-    seed = args.seed if getattr(args, "seed", None) is not None else cfg.get("seed", 0)
-    set_seed(seed)
-    rng = np.random.default_rng(seed)
-
-    ds = load_dataset(cfg)
+    ds = list(load_dataset(cfg))
     encoders = FrozenEncoders(
         backbone=cfg.encoders.backbone,
         pretrained=cfg.encoders.pretrained,
@@ -96,115 +87,116 @@ def run_real(args) -> dict:
         offline=cfg.encoders.get("offline", False),
     )
 
-    # group by identity; keep image-abundant identities, take an open-set subset
-    by_id: dict = {}
-    for s in ds:
-        by_id.setdefault(s.identity, []).append(s)
-    ids = [i for i, v in by_id.items() if len(v) >= args.min_imgs]
-    rng.shuffle(ids)
-    if args.max_ids:
-        ids = ids[: args.max_ids]
+    base_seed = args.seed if args.seed is not None else cfg.get("seed", 0)
+    seeds = list(getattr(cfg.eval, "seeds", [base_seed])) if getattr(args, "real_seeds", None) is None else args.real_seeds
+    if args.seed is not None:
+        seeds = [args.seed]
 
-    # resolve the attribute vocabulary actually present on this dataset
-    attr_keys: list = []
-    for i in ids:
-        cand = [k for k in _ATTR_PHRASES if k in by_id[i][0].attributes]
-        if cand:
-            attr_keys = cand
-            break
-    if not attr_keys:
-        attr_keys = ["Male"]
-
-    # disjoint context / probe split per identity: probe images are held out and
-    # never used to build the generator context or the enrolment caption, so AUC
-    # measures grounding to *unseen* images of the identity, not memorisation.
-    ctx_imgs: dict = {}
-    probe_paths, probe_ids = [], []
-    for i in ids:
-        imgs = list(by_id[i])
-        rng.shuffle(imgs)
-        n_probe = min(args.max_probe_per_id, max(1, len(imgs) // 2))
-        ctx_imgs[i] = imgs[n_probe:] or imgs  # fallback for tiny identities
-        for s in imgs[:n_probe]:
-            probe_paths.append(s.image_path)
-            probe_ids.append(i)
-    probe_emb = encoders.encode_image(probe_paths)
-    probe_ids = np.asarray(probe_ids)
-
-    # per-identity modal attributes (context images only) + attribute frequency
-    enrol_attrs = {i: _modal_attr(ctx_imgs[i], attr_keys) for i in ids}
-    freq = {k: float(np.mean([enrol_attrs[i][k] for i in ids])) for k in attr_keys}
-
-    sources = ["attribute", "discriminative", "rich"]
-    gen_caps = None
-    if getattr(args, "generator_ckpt", None):
-        from individuatenet.models.generator import generate_captions, load_generator
-        ctx = np.stack([
-            encoders.encode_image([s.image_path for s in ctx_imgs[i]]).mean(axis=0)
-            for i in ids
-        ])
-        gmodel = load_generator(args.generator_ckpt, device=cfg.get("device", "cpu"))
-        gcaps = generate_captions(gmodel, ctx, device=cfg.get("device", "cpu"),
-                                  max_new_tokens=cfg.generator.get("max_new_tokens", 40))
-        gen_caps = dict(zip(ids, gcaps))
-        sources = sources + ["generated"]
-        if getattr(args, "dump_captions", 0):
-            from individuatenet.train.train_generator import (
-                count_offtopic_tokens, count_repetition,
-            )
-            print("\n--- generated captions (safety audit) ---")
-            for i, cap in list(zip(ids, gcaps))[: args.dump_captions]:
-                off = count_offtopic_tokens([cap])[0]
-                rep = count_repetition([cap])[0]
-                flag = "  <-- OFF-TOPIC" if off > 0 else ""
-                print(f"[{i}] off={off:.0f} rep={rep:.2f} | {cap}{flag}")
-            print("--- end caption dump ---\n")
-
-    table: dict = {}
     rich_caps = None
     if getattr(args, "rich_captions", None):
         rich_caps = json.loads(Path(args.rich_captions).read_text(encoding="utf-8"))
-        n_hit = sum(
-            any(Path(str(s.image_path)).name in rich_caps for s in ctx_imgs[i])
-            for i in ids
-        )
-        print(f"[rich] free-text VLM captions: {n_hit}/{len(ids)} identities covered "
-              f"(rest fall back to attribute text)")
-    for source in sources:
-        captions = []
+
+    collected = {}
+    for seed in seeds:
+        set_seed(seed)
+        rng = np.random.default_rng(seed)
+
+        by_id: dict = {}
+        for s in ds:
+            by_id.setdefault(s.identity, []).append(s)
+        ids = [i for i, v in by_id.items() if len(v) >= args.min_imgs]
+        rng.shuffle(ids)
+        if args.max_ids:
+            ids = ids[: args.max_ids]
+
+        attr_keys: list = []
         for i in ids:
-            modal = enrol_attrs[i]
-            if source == "generated":
-                cap = gen_caps[i]
-            elif source == "discriminative":
-                active = [k for k in attr_keys if modal[k] == 1]
-                active.sort(key=lambda k: freq[k])  # rarest active attrs first
-                cap = build_captions(modal, "discriminative",
-                                     distinctive_keys=active[: args.distinctive_k])
-            elif source == "rich":
-                free_text = None
-                if rich_caps is not None:
-                    for s in ctx_imgs[i]:  # context images only -> no probe leakage
-                        key = Path(str(s.image_path)).name
-                        if key in rich_caps:
-                            free_text = rich_caps[key]
-                            break
-                cap = build_captions(modal, "rich", free_text=free_text)
-            else:
-                cap = build_captions(modal, source)
-            captions.append(cap)
-        gallery = encoders.encode_text(captions)  # (num_ids, D) text gallery
-        res = zero_shot_enrolment(
-            gallery, ids, probe_emb, probe_ids, ks=tuple(args.ks), seed=seed
-        )
+            cand = [k for k in _ATTR_PHRASES if k in by_id[i][0].attributes]
+            if cand:
+                attr_keys = cand
+                break
+        if not attr_keys:
+            attr_keys = ["Male"]
+
+        ctx_imgs: dict = {}
+        probe_paths, probe_ids = [], []
+        for i in ids:
+            imgs = list(by_id[i])
+            rng.shuffle(imgs)
+            n_probe = min(args.max_probe_per_id, max(1, len(imgs) // 2))
+            ctx_imgs[i] = imgs[n_probe:] or imgs
+            probe_paths.extend(s.image_path for s in imgs[:n_probe])
+            probe_ids.extend(i for _ in imgs[:n_probe])
+
+        probe_emb = encoders.encode_image(probe_paths)
+        probe_ids_arr = np.asarray(probe_ids)
+        enrol_attrs = {i: _modal_attr(ctx_imgs[i], attr_keys) for i in ids}
+        freq = {k: float(np.mean([enrol_attrs[i][k] for i in ids])) for k in attr_keys}
+
+        sources = ["attribute", "discriminative", "rich"]
+        gen_caps = None
+        if getattr(args, "generator_ckpt", None):
+            from individuatenet.models.generator import generate_captions, load_generator
+            ctx = np.stack([
+                encoders.encode_image([s.image_path for s in ctx_imgs[i]]).mean(axis=0)
+                for i in ids
+            ])
+            gmodel = load_generator(args.generator_ckpt, device=cfg.get("device", "cpu"))
+            gcaps = generate_captions(
+                gmodel,
+                ctx,
+                device=cfg.get("device", "cpu"),
+                max_new_tokens=cfg.generator.get("max_new_tokens", 40),
+            )
+            gen_caps = dict(zip(ids, gcaps))
+            sources.append("generated")
+
+        for source in sources:
+            captions = []
+            for i in ids:
+                modal = enrol_attrs[i]
+                if source == "generated":
+                    cap = gen_caps[i]
+                elif source == "discriminative":
+                    active = [k for k in attr_keys if modal[k] == 1]
+                    active.sort(key=lambda k: freq[k])
+                    cap = build_captions(modal, "discriminative", distinctive_keys=active[: args.distinctive_k])
+                elif source == "rich":
+                    free_text = None
+                    if rich_caps is not None:
+                        for s in ctx_imgs[i]:
+                            key = Path(str(s.image_path)).name
+                            if key in rich_caps:
+                                free_text = rich_caps[key]
+                                break
+                    cap = build_captions(modal, "rich", free_text=free_text)
+                else:
+                    cap = build_captions(modal, source)
+                captions.append(cap)
+
+            gallery = encoders.encode_text(captions)
+            res = zero_shot_enrolment(
+                gallery, ids, probe_emb, probe_ids_arr,
+                ks=tuple(args.ks), seed=seed,
+            )
+            for name, value in (("EER", res.eer), ("AUC", res.auc), ("Rank-1", res.rank_k[1])):
+                collected.setdefault(source, {}).setdefault(name, []).append(float(value))
+            collected.setdefault(source, {}).setdefault("AUC_CI_low", []).append(float(res.auc_ci[0]))
+            collected.setdefault(source, {}).setdefault("AUC_CI_high", []).append(float(res.auc_ci[1]))
+
+            print(f"seed={seed:2d} {source:>14}  EER={100*res.eer:6.2f}  "
+                  f"AUC={res.auc:.3f}  Rank-1={100*res.rank_k[1]:6.2f}  "
+                  f"(probes={res.n_probes}, gallery={res.n_gallery})")
+
+    table = {}
+    for source, metrics in collected.items():
         table[source] = {
-            "EER": (res.eer, 0.0),
-            "AUC": (res.auc, 0.0),
-            "Rank-1": (res.rank_k[1], 0.0),
+            metric: (float(np.mean(values)), float(np.std(values, ddof=1)))
+            if len(values) > 1 else (float(values[0]), 0.0)
+            for metric, values in metrics.items()
+            if metric in ("EER", "AUC", "Rank-1")
         }
-        print(f"{source:>14}  EER={100*res.eer:6.2f}  AUC={res.auc:.3f}  "
-              f"Rank-1={100*res.rank_k[1]:6.2f}  "
-              f"(probes={res.n_probes}, gallery={res.n_gallery})")
+
     if encoders.offline:
         print("\n[warning] encoders ran OFFLINE (hashing fallback): numbers are "
               "pipeline-only, not meaningful. Set encoders.offline=false with "
@@ -256,6 +248,8 @@ def main() -> None:
     ap.add_argument("--rich_captions", type=str, default=None,
                     help="real path: JSON {image_path: caption} from scripts/caption_vlm.py; "
                          "makes the 'rich' source a genuine free-text VLM baseline")
+    ap.add_argument("--real_seeds", type=int, nargs="+", default=None,
+                    help="real path: identity-disjoint seeds; defaults to cfg.eval.seeds")
     args = ap.parse_args()
 
     if args.config:
