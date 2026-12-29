@@ -13,7 +13,10 @@ AUC rise from `attribute` to `generated` -- the shape of Table 1.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
+import time
 from pathlib import Path
 
 import _bootstrap  # noqa: F401
@@ -22,7 +25,7 @@ import numpy as np
 
 from individuatenet.data.synthetic import SOURCE_INDIVIDUATION, make_regime, split_context_probe
 from individuatenet.eval import zero_shot_enrolment
-from individuatenet.utils import set_seed
+from individuatenet.utils import expand_ckpts, set_seed
 
 
 def _agg(values):
@@ -71,8 +74,88 @@ def _modal_attr(imgs, keys):
     return out
 
 
+def _fmt_t(sec: float) -> str:
+    sec = int(max(0, sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}h{m:02d}m{s:02d}s" if h else f"{m}m{s:02d}s"
+
+
+class _Tick:
+    """Throttled progress line with elapsed time and ETA."""
+
+    def __init__(self, label: str, total: int, every: float = 20.0):
+        self.label, self.total, self.every = label, max(1, total), every
+        self.t0 = self.last = time.time()
+        self.n = 0
+
+    def step(self, k: int = 1) -> None:
+        self.n += k
+        now = time.time()
+        if self.n >= self.total or now - self.last >= self.every:
+            self.last = now
+            el = now - self.t0
+            eta = el / self.n * (self.total - self.n)
+            print(f"    [{self.label}] {self.n}/{self.total} "
+                  f"({100 * self.n / self.total:.0f}%)  elapsed {_fmt_t(el)}  "
+                  f"ETA {_fmt_t(eta)}", flush=True)
+
+
+def _encode_images(encoders, paths, bs: int, label: str):
+    """Mini-batched image encode with progress/ETA (one giant forward pass OOMs)."""
+    if not paths:
+        return np.zeros((0, encoders.dim), dtype=np.float32)
+    tick = _Tick(label, len(paths))
+    chunks = []
+    for i in range(0, len(paths), bs):
+        chunk = paths[i:i + bs]
+        chunks.append(encoders.encode_image(chunk))
+        tick.step(len(chunk))
+    return np.concatenate(chunks, axis=0)
+
+
+def _atomic_write(path: Path, write_fn) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    write_fn(tmp)
+    os.replace(tmp, path)
+
+
+def _save_state(path: Path, state: dict) -> None:
+    _atomic_write(path, lambda t: t.write_text(json.dumps(state), encoding="utf-8"))
+
+
+def _save_cache(path: Path, cache: dict) -> None:
+    def _w(t):
+        with open(t, "wb") as f:
+            np.savez(f, **cache)
+    _atomic_write(path, _w)
+
+
+def _fingerprint(args) -> str:
+    """Hash of everything (except the checkpoints) that changes the numbers."""
+    cfg_bytes = Path(args.config).read_bytes()
+    rich = getattr(args, "rich_captions", None)
+    rich_bytes = Path(rich).read_bytes() if rich else b""
+    key = {
+        "cfg": hashlib.sha1(cfg_bytes).hexdigest(),
+        "rich": hashlib.sha1(rich_bytes).hexdigest(),
+        "min_imgs": args.min_imgs, "max_ids": args.max_ids,
+        "max_probe_per_id": args.max_probe_per_id,
+        "distinctive_k": args.distinctive_k, "ks": list(args.ks),
+        "max_ctx_per_id": getattr(args, "max_ctx_per_id", 0),
+    }
+    return hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()[:10]
+
+
 def run_real(args) -> dict:
-    """E1 on real data, repeated over identity-disjoint open-set splits."""
+    """E1 on real data, repeated over identity-disjoint open-set splits.
+
+    Resumable: every finished (seed, source) result is written to
+    ``<out>.state.json`` and the expensive image embeddings to ``<out>.cache/``;
+    re-running the same command skips finished work. New checkpoints just add
+    sources. Use --no_resume to start over.
+    """
     from individuatenet.utils import load_config
     from individuatenet.data.real import load_dataset
     from individuatenet.data.captions import build_captions, _ATTR_PHRASES
@@ -96,8 +179,54 @@ def run_real(args) -> dict:
     if getattr(args, "rich_captions", None):
         rich_caps = json.loads(Path(args.rich_captions).read_text(encoding="utf-8"))
 
-    collected = {}
-    for seed in seeds:
+    # resolve checkpoints up front so a bad path fails before any encoding work
+    ckpts = expand_ckpts(getattr(args, "generator_ckpt", None))
+    if ckpts:
+        print("generator checkpoints:")
+        for label, path in ckpts.items():
+            print(f"  {label:>28} <- {path}")
+
+    dev = cfg.get("device", "cpu")
+    img_bs = getattr(args, "img_batch", 64)
+    no_resume = getattr(args, "no_resume", False)
+    ckpt_sig = {}
+    for label, path in ckpts.items():
+        st = Path(path).stat()
+        ckpt_sig[label] = f"{path}|{st.st_size}|{st.st_mtime_ns}"
+
+    fp = _fingerprint(args)
+    out_path = Path(args.out.replace("synthetic", "real"))
+    state_path = out_path.with_suffix(".state.json")
+    cache_dir = out_path.parent / f"{out_path.stem}.cache"
+    state = {"fp": fp, "done": {}}
+    if no_resume:
+        print("[resume] disabled (--no_resume): starting fresh")
+    elif state_path.exists():
+        try:
+            prev = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prev = {}
+        if prev.get("fp") == fp:
+            state = prev
+            print(f"[resume] {len(state['done'])} finished (seed, source) results "
+                  f"loaded from {state_path}")
+        else:
+            print("[resume] settings changed since the saved state: starting fresh")
+    done = state["done"]
+
+    all_sources = ["attribute", "discriminative", "rich"] + list(ckpts)
+
+    def _is_done(seed, source) -> bool:
+        e = done.get(f"{seed}|{source}")
+        return e is not None and e.get("sig", "") == ckpt_sig.get(source, "")
+
+    run_t0 = time.time()
+    seeds_run = 0
+    for si, seed in enumerate(seeds):
+        if all(_is_done(seed, s) for s in all_sources):
+            print(f"seed={seed}: all {len(all_sources)} sources already done -> skipped")
+            continue
+        print(f"\n=== seed {seed} ({si + 1}/{len(seeds)}) ===", flush=True)
         set_seed(seed)
         rng = np.random.default_rng(seed)
 
@@ -128,34 +257,61 @@ def run_real(args) -> dict:
             probe_paths.extend(s.image_path for s in imgs[:n_probe])
             probe_ids.extend(i for _ in imgs[:n_probe])
 
-        probe_emb = encoders.encode_image(probe_paths)
+        cache_path = cache_dir / f"seed{seed}_{fp}.npz"
+        cache: dict = {}
+        if cache_path.exists() and not no_resume:
+            try:
+                cache = dict(np.load(cache_path))
+            except Exception:  # corrupt/partial cache: just recompute
+                cache = {}
+        if "ctx" in cache and cache["ctx"].shape[0] != len(ids):
+            cache.pop("ctx")
+        if "probe_emb" in cache and cache["probe_emb"].shape[0] == len(probe_paths):
+            probe_emb = cache["probe_emb"]
+            print(f"    probe embeddings loaded from cache ({len(probe_paths)} images)")
+        else:
+            probe_emb = _encode_images(encoders, probe_paths, img_bs,
+                                       f"seed {seed} probe images")
+            cache["probe_emb"] = probe_emb
+            _save_cache(cache_path, cache)
         probe_ids_arr = np.asarray(probe_ids)
         enrol_attrs = {i: _modal_attr(ctx_imgs[i], attr_keys) for i in ids}
         freq = {k: float(np.mean([enrol_attrs[i][k] for i in ids])) for k in attr_keys}
 
-        sources = ["attribute", "discriminative", "rich"]
-        gen_caps = None
-        if getattr(args, "generator_ckpt", None):
-            from individuatenet.models.generator import generate_captions, load_generator
-            ctx = np.stack([
-                encoders.encode_image([s.image_path for s in ctx_imgs[i]]).mean(axis=0)
-                for i in ids
-            ])
-            gmodel = load_generator(args.generator_ckpt, device=cfg.get("device", "cpu"))
-            gcaps = generate_captions(
-                gmodel,
-                ctx,
-                device=cfg.get("device", "cpu"),
-                max_new_tokens=cfg.generator.get("max_new_tokens", 40),
-            )
-            gen_caps = dict(zip(ids, gcaps))
-            sources.append("generated")
+        max_ctx = getattr(args, "max_ctx_per_id", 0)
+        n_total = len(all_sources)
+        for source in all_sources:
+            if _is_done(seed, source):
+                continue
+            t_src = time.time()
+            gen_caps: dict = {}
+            if source in ckpts:
+                if "ctx" not in cache:
+                    sel = [list(ctx_imgs[i])[:max_ctx] if max_ctx else list(ctx_imgs[i])
+                           for i in ids]
+                    flat = [s.image_path for imgs in sel for s in imgs]
+                    emb = _encode_images(encoders, flat, img_bs,
+                                         f"seed {seed} context images")
+                    offs = np.cumsum([0] + [len(imgs) for imgs in sel])
+                    cache["ctx"] = np.stack([
+                        emb[offs[k]:offs[k + 1]].mean(axis=0) for k in range(len(ids))
+                    ])
+                    _save_cache(cache_path, cache)
+                from individuatenet.models.generator import generate_captions, load_generator
+                print(f"    [{source}] generating captions for {len(ids)} identities ...",
+                      flush=True)
+                gmodel = load_generator(ckpts[source], device=dev)
+                gcaps = generate_captions(
+                    gmodel, cache["ctx"], device=dev,
+                    max_new_tokens=cfg.generator.get("max_new_tokens", 40),
+                )
+                gen_caps = dict(zip(ids, gcaps))
+                del gmodel  # free memory between checkpoints
 
-        for source in sources:
             captions = []
             for i in ids:
                 modal = enrol_attrs[i]
-                if source == "generated":
+                if source in ckpts:
                     cap = gen_caps[i]
                 elif source == "discriminative":
                     active = [k for k in attr_keys if modal[k] == 1]
@@ -179,14 +335,36 @@ def run_real(args) -> dict:
                 gallery, ids, probe_emb, probe_ids_arr,
                 ks=tuple(args.ks), seed=seed,
             )
-            for name, value in (("EER", res.eer), ("AUC", res.auc), ("Rank-1", res.rank_k[1])):
-                collected.setdefault(source, {}).setdefault(name, []).append(float(value))
-            collected.setdefault(source, {}).setdefault("AUC_CI_low", []).append(float(res.auc_ci[0]))
-            collected.setdefault(source, {}).setdefault("AUC_CI_high", []).append(float(res.auc_ci[1]))
+            done[f"{seed}|{source}"] = {
+                "sig": ckpt_sig.get(source, ""),
+                "metrics": {
+                    "EER": float(res.eer), "AUC": float(res.auc),
+                    "Rank-1": float(res.rank_k[1]),
+                    "AUC_CI_low": float(res.auc_ci[0]), "AUC_CI_high": float(res.auc_ci[1]),
+                },
+                "n_probes": int(res.n_probes), "n_gallery": int(res.n_gallery),
+                "captions": [str(c) for c in captions],
+            }
+            _save_state(state_path, state)
 
-            print(f"seed={seed:2d} {source:>14}  EER={100*res.eer:6.2f}  "
+            n_done = sum(_is_done(seed, s) for s in all_sources)
+            print(f"seed={seed:2d} {source:>20}  EER={100*res.eer:6.2f}  "
                   f"AUC={res.auc:.3f}  Rank-1={100*res.rank_k[1]:6.2f}  "
-                  f"(probes={res.n_probes}, gallery={res.n_gallery})")
+                  f"(probes={res.n_probes}, gallery={res.n_gallery})  "
+                  f"[{n_done}/{n_total} sources, {_fmt_t(time.time() - t_src)}]", flush=True)
+
+        seeds_run += 1
+        left = [sd for sd in seeds[si + 1:]
+                if not all(_is_done(sd, s) for s in all_sources)]
+        el = time.time() - run_t0
+        print(f"[overall] seed {seed} complete; {len(left)} seed(s) left; elapsed "
+              f"{_fmt_t(el)}; ETA ~{_fmt_t(el / seeds_run * len(left))}", flush=True)
+
+    collected: dict = {}
+    for seed in seeds:
+        for source in all_sources:
+            for name, value in done[f"{seed}|{source}"]["metrics"].items():
+                collected.setdefault(source, {}).setdefault(name, []).append(float(value))
 
     table = {}
     for source, metrics in collected.items():
@@ -239,8 +417,16 @@ def main() -> None:
     ap.add_argument("--max_probe_per_id", type=int, default=10)
     ap.add_argument("--distinctive_k", type=int, default=3)
     ap.add_argument("--ks", type=int, nargs="+", default=[1, 5, 10])
-    ap.add_argument("--generator_ckpt", type=str, default=None,
-                    help="real path: add a 'generated' source from a trained checkpoint")
+    ap.add_argument("--generator_ckpt", type=str, nargs="+", default=None,
+                    help="real path: one or more checkpoints (files, globs, or dirs of *.pt); "
+                         "each adds a 'generated' source (labelled generated:<name> when >1)")
+    ap.add_argument("--no_resume", action="store_true",
+                    help="real path: ignore <out>.state.json / <out>.cache and recompute everything")
+    ap.add_argument("--img_batch", type=int, default=64,
+                    help="real path: image-encode mini-batch size (lower if CUDA OOM)")
+    ap.add_argument("--max_ctx_per_id", type=int, default=0,
+                    help="real path: cap context images per identity when computing the "
+                         "generator's context embedding (0 = all; lower = faster, changes results)")
     ap.add_argument("--dump_captions", type=int, default=0,
                     help="print the first N generated captions (safety audit) before scoring")
     ap.add_argument("--seed", type=int, default=None,
