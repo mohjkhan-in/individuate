@@ -27,6 +27,42 @@ def _hash_vector(text: str, dim: int) -> np.ndarray:
     return out / norm if norm > 0 else out
 
 
+def usable_device(device: str) -> str:
+    """Return ``device`` if it can really run kernels, else ``"cpu"``.
+
+    ``torch.cuda.is_available()`` is True on old GPUs (e.g. GTX 1080 Ti, sm_61)
+    whose compute capability the installed torch build no longer ships kernels
+    for; the first CUDA op then dies with "no kernel image is available". We
+    compare the device capability against ``torch.cuda.get_arch_list()`` and fall
+    back to CPU. Override with env ``INET_DEVICE`` (e.g. ``cpu``).
+    """
+    device = os.environ.get("INET_DEVICE", device)
+    if not (isinstance(device, str) and device.startswith("cuda")):
+        return device
+    import warnings
+
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            warnings.warn(f"CUDA requested ('{device}') but unavailable -> using CPU")
+            return "cpu"
+        idx = torch.device(device).index or 0
+        major, minor = torch.cuda.get_device_capability(idx)
+        cap = major * 10 + minor
+        archs = torch.cuda.get_arch_list()
+        sm = {int(a[3:].split("_")[0]) for a in archs if a.startswith("sm_")}
+        ptx = {int(a[8:]) for a in archs if a.startswith("compute_")}
+        if cap in sm or any(p <= cap for p in ptx):
+            return device
+        warnings.warn(
+            f"GPU sm_{cap} not supported by this torch build ({archs}) -> using CPU"
+        )
+        return "cpu"
+    except Exception:  # noqa: BLE001 - never fail device selection
+        return device
+
+
 class FrozenEncoders:
     def __init__(
         self,
@@ -39,7 +75,7 @@ class FrozenEncoders:
     ):
         self.backbone = backbone
         self.pretrained = pretrained
-        self.device = device
+        self.device = usable_device(device)
         self.dim = dim
         self.batch_size = int(os.environ.get("INET_ENC_BATCH", batch_size))
         self.offline = (

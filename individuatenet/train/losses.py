@@ -28,7 +28,12 @@ class RewardWeights:
     rep_weight: float = 0.0  # penalty on degenerate repetition / looping (0 = off)
     offtopic_weight: float = 0.0  # penalty on off-topic persona / explicit words (0 = off)
     face_weight: float = 0.0  # positive reward for on-face descriptive vocabulary (0 = off)
-
+    # Constrained form: max reward s.t. E[BCE(a|t)] >= attr_bce_target. When
+    # dual_lr > 0, lambda_attr is the Lagrange multiplier, adapted by projected
+    # dual ascent (see GeneratorTrainer._dual_update) instead of being hand-tuned.
+    dual_lr: float = 0.0  # 0 = fixed lambda_attr (original behaviour)
+    attr_bce_target: float = 0.5  # min mean capped-BCE (<= attr_bce_cap)
+    lambda_max: float = 5.0  # projection upper bound on the multiplier
 
 class IndividuationReward:
     def __init__(self, weights: RewardWeights):

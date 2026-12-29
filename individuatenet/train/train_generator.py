@@ -260,7 +260,25 @@ class GeneratorTrainer:
 
         comps["loss"] = float(loss.item())
         comps["baseline"] = self._baseline
+        self._dual_update(comps)
+        comps["lambda"] = float(self.reward.w.lambda_attr)
         return comps
+
+    def _dual_update(self, comps: Dict[str, float]) -> None:
+        """Projected dual ascent on the leakage multiplier (constrained objective).
+
+        Solves  max E[R'(T)]  s.t.  E[BCE(a|t)] >= attr_bce_target  (i.e. the
+        caption must not make attributes predictable beyond the target), by
+        lambda <- clip(lambda + dual_lr * (target - E[BCE]), 0, lambda_max).
+        Leakage above budget (BCE too low) raises lambda; slack lowers it, so the
+        trade-off is set by the budget, not a hand-tuned grid. No-op if dual_lr==0.
+        """
+        w = self.reward.w
+        if not w.dual_lr:
+            return
+        mean_bce = comps["i_ta"]  # mean of the capped per-sample BCE
+        violation = min(w.attr_bce_target, w.attr_bce_cap) - mean_bce
+        w.lambda_attr = float(min(max(w.lambda_attr + w.dual_lr * violation, 0.0), w.lambda_max))
 
     def fit(self, data_iter: Callable[[], Dict[str, torch.Tensor]]):
         import os
@@ -339,6 +357,7 @@ class GeneratorTrainer:
                 "gen_cfg": dataclasses.asdict(self.model.cfg),
                 "opt": self.opt.state_dict(),
                 "baseline": self._baseline,
+                "lambda_attr": self.reward.w.lambda_attr,
                 "step": step,
             },
             tmp,
@@ -346,35 +365,14 @@ class GeneratorTrainer:
         os.replace(tmp, path)
 
     def _load_ckpt(self, path: str) -> int:
-        import os
-        import pickle
-
-        try:
-            ckpt = torch.load(path, map_location=self.device, weights_only=False)
-            if not isinstance(ckpt, dict) or "context" not in ckpt:
-                raise ValueError("checkpoint lacks context state")
-            self.model.context.load_state_dict(ckpt["context"])
-            if "opt" in ckpt:
-                self.opt.load_state_dict(ckpt["opt"])
-            self._baseline = ckpt.get("baseline", 0.0)
-            return int(ckpt.get("step", 0))
-        except (pickle.UnpicklingError, EOFError, OSError, RuntimeError,
-                KeyError, AttributeError, ValueError, TypeError) as exc:
-            corrupt = path + ".corrupt"
-            try:
-                if os.path.exists(corrupt):
-                    os.remove(corrupt)
-                os.replace(path, corrupt)
-                location = f"; backed up at {corrupt}"
-            except OSError:
-                try:
-                    os.remove(path)
-                    location = "; removed corrupt checkpoint"
-                except OSError:
-                    location = "; leaving corrupt checkpoint in place"
-            self._baseline = 0.0
-            print(f"[resume] invalid checkpoint at {path}: {exc}{location}; restarting at step 0")
-            return 0
+        ckpt = torch.load(path, map_location=self.device, weights_only=False)
+        self.model.context.load_state_dict(ckpt["context"])
+        if "opt" in ckpt:
+            self.opt.load_state_dict(ckpt["opt"])
+        self._baseline = ckpt.get("baseline", 0.0)
+        if self.reward.w.dual_lr and "lambda_attr" in ckpt:
+            self.reward.w.lambda_attr = float(ckpt["lambda_attr"])
+        return int(ckpt.get("step", 0))
 
 
 def train_generator(model, reward, encode_text, data_iter, cfg: TrainConfig, device="cpu"):

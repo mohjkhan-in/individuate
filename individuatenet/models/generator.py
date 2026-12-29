@@ -257,12 +257,10 @@ def save_generator(model: "IndividuateNet", path: str) -> None:
 
 
 def _safe_device(device: str) -> str:
-    """Fall back to CPU when CUDA is requested but unavailable (old driver / CPU node)."""
-    if isinstance(device, str) and device.startswith("cuda") and not torch.cuda.is_available():
-        import warnings
-        warnings.warn(f"CUDA requested ('{device}') but unavailable -> using CPU")
-        return "cpu"
-    return device
+    """Fall back to CPU when CUDA is unavailable or its arch is unsupported by this torch."""
+    from .encoders import usable_device
+
+    return usable_device(device)
 
 
 def load_generator(path: str, device: str = "cpu") -> "IndividuateNet":

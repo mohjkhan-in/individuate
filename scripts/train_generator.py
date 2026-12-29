@@ -70,6 +70,9 @@ def main() -> None:
             rep_weight=cfg.generator.get("rep_weight", 0.0),
             offtopic_weight=cfg.generator.get("offtopic_weight", 0.0),
             face_weight=cfg.generator.get("face_weight", 0.0),
+            dual_lr=cfg.generator.get("dual_lr", 0.0),
+            attr_bce_target=cfg.generator.get("attr_bce_target", 0.5),
+            lambda_max=cfg.generator.get("lambda_max", 5.0),
         )
     )
 
