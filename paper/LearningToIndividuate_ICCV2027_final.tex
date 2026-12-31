@@ -88,7 +88,7 @@ Prior evidence suggests that caption \emph{individuation}, rather than embedding
 \item \textbf{Theory of when descriptions can enrol}: an exact decomposition of $\U$, a Fano-type ceiling set by $I(T;Y)$, a look-dependence result showing that attribute information helps only when the probe repeats the enrolment appearance, and a collision ceiling.
 \item \textbf{Training-free prediction}: $\U$, measured before any biometric experiment, orders caption sources by zero-shot AUC in synthetic data, CelebA, and VGGFace2 (pooled Spearman $0.963$); on real data the leakage term is numerically zero, so this validates $I(T;Y)$ as the predictor.
 \item \textbf{\method{}}: to our knowledge, the first caption generator trained directly on an identity-information objective with a conditional attribute-leakage penalty, grounding and safety shaping, and no external VLM at deployment.
-\item \textbf{Evidence under stress}: disjoint-probe gains on CelebA and VGGFace2 over attribute, discriminative, and BLIP captions, and an attribute-cohort collision test.
+\item \textbf{Evidence under stress}: disjoint-probe gains on CelebA and VGGFace2 over attribute, discriminative, and BLIP captions, and an attribute-cohort collision test, a full-gallery (8,631-identity) VGGFace2 scale-up, and a caption audit with a label-permutation control that returns AUC to chance.
 \end{itemize}
 
 \section{Related Work}
@@ -430,6 +430,34 @@ CelebA & Attribute & 30.63 & 43.17\\
 \caption{Attribute-cohort collision verification. Chance is EER $50\%$. Random EER is from the collision-test evaluation split and can differ slightly from Tables~\ref{tab:celeba} and~\ref{tab:vgg}.}
 \label{tab:collision}
 \end{table}
+
+\subsection{Caption audit and label-permutation control}
+A high AUC could come from text artefacts (length, templates, leaked names or biography) rather than identity-specific content. We audit the CelebA captions of the 300 enrolled identities (three seeds, Table~\ref{tab:audit}). As a control, we reassign each caption embedding to a random other identity before scoring, which keeps every text statistic but destroys the identity link.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lc@{}}
+\toprule
+Statistic (300 captions per seed) & Value\\
+\midrule
+Unique captions & 99.9\%\\
+Captions with a proper noun or digit & 0.8\% (2/300)\\
+Off-topic (occupation, biography, explicit) & 0\\
+Mean $n$-gram repetition rate & 0.012\\
+Facial-vocabulary words per caption & 8.0\\
+Mean cosine to nearest other caption & 0.92\\
+\midrule
+AUC, true identity link & 0.867\\
+AUC, permuted identity link (9 draws) & 0.495\std{0.011}\\
+EER, permuted identity link (9 draws) & 50.4\std{1.0}\\
+\bottomrule
+\end{tabular}
+\caption{Audit of generated CelebA captions and label-permutation control. The permuted link falls to chance, so the gain is identity-specific rather than a text artefact.}
+\label{tab:audit}
+\end{table}
+
+The captions are lexically facial, contain essentially no names or off-topic content, and are almost all unique; permuting the identity link returns AUC to chance. The audit also shows a limitation: captions are close to each other in embedding space (mean nearest-neighbour cosine $0.92$) because they share a descriptive template, so the identity signal is a small residual on top of it, and some phrases are not human-plausible (for example, ``light blue nose''). We therefore describe the outputs as grounded in facial vocabulary, not as fluent or faithful descriptions; a human study is left to future work.
 
 \subsection{Reward ablation}
 Table~\ref{tab:ablation} is a single-seed CelebA ablation. Removing the attribute penalty raises AUC but allows attribute leakage. Removing grounding/safety terms raises AUC through confabulation. Removing the KL term produces disfluent text. Excessive attribute suppression collapses output to a generic template. The full model is selected as a grounded, safe operating point rather than by raw AUC alone (Fig.~\ref{fig:lambda}).
