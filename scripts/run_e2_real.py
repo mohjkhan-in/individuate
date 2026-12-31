@@ -137,6 +137,8 @@ def run(args) -> dict:
     rich_caps = None
     if args.rich_captions:
         rich_caps = json.loads(Path(args.rich_captions).read_text(encoding="utf-8"))
+    from individuatenet.data.captions import make_rich_lookup
+    rich_lookup = make_rich_lookup(rich_caps) if rich_caps is not None else None
 
     id_pos = {i: p for p, i in enumerate(ids)}  # identity -> row index in per-id caption array
 
@@ -154,11 +156,10 @@ def run(args) -> dict:
                                      distinctive_keys=active[: args.distinctive_k])
             elif source == "rich":
                 free_text = None
-                if rich_caps is not None:
+                if rich_lookup is not None:
                     for s in ctx_imgs[i]:
-                        key = Path(str(s.image_path)).name
-                        if key in rich_caps:
-                            free_text = rich_caps[key]
+                        free_text = rich_lookup(s.image_path)
+                        if free_text:
                             break
                 cap = build_captions(modal, "rich", free_text=free_text)
             else:

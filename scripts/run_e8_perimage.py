@@ -105,7 +105,7 @@ def _encode_images(encoders, paths, bs, label):
 def run(args) -> dict:
     from individuatenet.utils import load_config
     from individuatenet.data.real import load_dataset
-    from individuatenet.data.captions import build_captions, _ATTR_PHRASES
+    from individuatenet.data.captions import build_captions, _ATTR_PHRASES, make_rich_lookup
     from individuatenet.models.encoders import FrozenEncoders
     from individuatenet.models.generator import generate_captions, load_generator
 
@@ -118,6 +118,7 @@ def run(args) -> dict:
         raise SystemExit("encoders loaded OFFLINE (hashing): refusing to run.")
     rich_caps = (json.loads(Path(args.rich_captions).read_text(encoding="utf-8"))
                  if args.rich_captions else None)
+    rich_lookup = make_rich_lookup(rich_caps) if rich_caps is not None else None
     gmodel = load_generator(args.generator_ckpt, device=dev)
     max_new = cfg.generator.get("max_new_tokens", 40)
 
@@ -132,6 +133,10 @@ def run(args) -> dict:
         set_seed(seed)
         rng = np.random.default_rng(seed)
         ids = [i for i, v in by_id.items() if len(v) >= args.min_imgs]
+        if rich_lookup is not None and not args.no_restrict_to_rich:
+            # caption_vlm only captions a subset of identities: evaluate on those
+            ids = [i for i in ids if any(rich_lookup(s.image_path) for s in by_id[i])]
+            print(f"  restricted to {len(ids)} identities with free-text captions")
         rng.shuffle(ids)
         if args.max_ids:
             ids = ids[: args.max_ids]
@@ -175,7 +180,7 @@ def run(args) -> dict:
             caps["discriminative"].append(
                 build_captions(d, "discriminative", distinctive_keys=active[: args.distinctive_k]))
             if rich_caps is not None:
-                ft = rich_caps.get(Path(str(s.image_path)).name)
+                ft = rich_lookup(s.image_path)
                 rich_hit += ft is not None
                 caps["rich"].append(build_captions(d, "rich", free_text=ft))
         if rich_caps is not None:
@@ -188,6 +193,10 @@ def run(args) -> dict:
         pooled = np.stack([ctx_emb[ctx_ids == i].mean(axis=0) for i in ids])
         pcaps = dict(zip(ids, generate_captions(gmodel, pooled, device=dev, max_new_tokens=max_new)))
         caps["generated_pooled"] = [pcaps[i] for i in ctx_ids]
+        # leak-injection control: identical identity information (pooled caption) plus
+        # this image's own attribute phrases -> I(T;Y) ~ unchanged, I(T;A|Y) injected.
+        caps["pooled+attr"] = [f"{p} {a}" for p, a in zip(caps["generated_pooled"],
+                                                          caps["attribute"])]
 
         # ---- enrolment images and look-distance threshold (shared by all sources) ----
         rows_of = {i: np.where(ctx_ids == i)[0] for i in ids}
@@ -248,6 +257,8 @@ def run(args) -> dict:
 
 
 def main() -> None:
+    ap.add_argument("--no_restrict_to_rich", action="store_true",
+                    help="do not restrict identities to those with free-text captions")
     ap = argparse.ArgumentParser(description="E8: per-image captions / full-U test.")
     ap.add_argument("--config", required=True)
     ap.add_argument("--generator_ckpt", required=True)

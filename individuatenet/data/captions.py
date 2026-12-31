@@ -77,6 +77,39 @@ def rich_caption(attr: Dict[str, int], free_text: str | None = None) -> str:
     return attribute_caption(attr)
 
 
+def make_rich_lookup(rich: Dict[str, str]):
+    """Return ``lookup(image_path) -> free text | None`` for a ``caption_vlm`` JSON.
+
+    ``caption_vlm.py`` keys captions by the FULL image path, so a bare-basename
+    lookup never matches (and VGGFace2 basenames such as ``0001_01.jpg`` repeat
+    across identities). Match in order: exact path, last-two-components
+    (``n000001/0001_01.jpg``), then a basename that is unique in the file.
+    """
+    def _norm(p) -> str:
+        return str(p).replace("\\", "/")
+
+    exact = {_norm(k): v for k, v in rich.items()}
+    tail2: Dict[str, str] = {}
+    base: Dict[str, list] = {}
+    for k, v in exact.items():
+        parts = k.split("/")
+        tail2.setdefault("/".join(parts[-2:]), v)
+        base.setdefault(parts[-1], []).append(v)
+
+    def lookup(path):
+        p = _norm(path)
+        if p in exact:
+            return exact[p]
+        parts = p.split("/")
+        t = "/".join(parts[-2:])
+        if t in tail2:
+            return tail2[t]
+        b = base.get(parts[-1])
+        return b[0] if b is not None and len(b) == 1 else None
+
+    return lookup
+
+
 def build_captions(
     attr: Dict[str, int],
     source: str = "attribute",

@@ -63,7 +63,20 @@ def test_permute_within_identity_preserves_per_identity_multiset():
         assert np.allclose(np.sort(a[m], axis=0), np.sort(p[m], axis=0))
 
 
+def test_rich_lookup_full_path_keys():
+    from individuatenet.data.captions import make_rich_lookup
+    rich = {"/a/vgg/train/n000001/0001_01.jpg": "A", "/a/vgg/train/n000002/0001_01.jpg": "B",
+            "/a/celeba/img_align_celeba/000001.jpg": "C"}
+    lk = make_rich_lookup(rich)
+    assert lk("/a/vgg/train/n000001/0001_01.jpg") == "A"          # exact
+    assert lk("/other/root/n000002/0001_01.jpg") == "B"           # parent/name
+    assert lk("/x/y/000001.jpg") == "C"                           # unique basename
+    assert lk("/x/n000009/0001_01.jpg") is None                   # ambiguous basename
+    assert lk("C:\\d\\n000001\\0001_01.jpg") == "A"               # windows separators
+
+
 if __name__ == "__main__":
+    test_rich_lookup_full_path_keys()
     test_perimage_leak_and_changed_look()
     test_permute_within_identity_preserves_per_identity_multiset()
     print("OK")

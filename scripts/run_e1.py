@@ -178,6 +178,8 @@ def run_real(args) -> dict:
     rich_caps = None
     if getattr(args, "rich_captions", None):
         rich_caps = json.loads(Path(args.rich_captions).read_text(encoding="utf-8"))
+    from individuatenet.data.captions import make_rich_lookup
+    rich_lookup = make_rich_lookup(rich_caps) if rich_caps is not None else None
 
     # resolve checkpoints up front so a bad path fails before any encoding work
     ckpts = expand_ckpts(getattr(args, "generator_ckpt", None))
@@ -319,11 +321,10 @@ def run_real(args) -> dict:
                     cap = build_captions(modal, "discriminative", distinctive_keys=active[: args.distinctive_k])
                 elif source == "rich":
                     free_text = None
-                    if rich_caps is not None:
+                    if rich_lookup is not None:
                         for s in ctx_imgs[i]:
-                            key = Path(str(s.image_path)).name
-                            if key in rich_caps:
-                                free_text = rich_caps[key]
+                            free_text = rich_lookup(s.image_path)
+                            if free_text:
                                 break
                     cap = build_captions(modal, "rich", free_text=free_text)
                 else:
