@@ -54,6 +54,38 @@ def _permute_within_identity(attr: np.ndarray, ids: np.ndarray, rng) -> np.ndarr
     return out
 
 
+def heldout_leak_r2(text, attr, ids, folds=5, ridge=0.1, seed=0):
+    """Calibrated, bias-free leakage in [0,1]: held-out R^2 of predicting the
+    within-identity-centred attributes from the caption embedding, averaged over
+    attributes (negative per-attribute R^2 clipped to 0). Identity-grouped K-fold,
+    so there is no in-sample optimism and a shuffled-attribute null is ~0."""
+    from individuatenet.mi.np_estimators import _ridge_fit, _ridge_predict
+
+    text = np.asarray(text, dtype=np.float64)
+    a = np.asarray(attr, dtype=np.float64).copy()
+    ids = np.asarray(ids)
+    for i in np.unique(ids):
+        m = ids == i
+        a[m] -= a[m].mean(axis=0, keepdims=True)
+    uniq = np.unique(ids)
+    fold_of = dict(zip(uniq, np.random.default_rng(seed).permutation(len(uniq)) % folds))
+    f = np.array([fold_of[i] for i in ids])
+    sse = np.zeros(a.shape[1])
+    sst = np.zeros(a.shape[1])
+    for k in range(folds):
+        tr, te = f != k, f == k
+        if te.sum() == 0 or tr.sum() == 0:
+            continue
+        w = _ridge_fit(text[tr], a[tr], ridge)
+        pred = _ridge_predict(text[te], w)
+        sse += ((a[te] - pred) ** 2).sum(axis=0)
+        sst += ((a[te] - a[tr].mean(axis=0)) ** 2).sum(axis=0)
+    ok = sst > 1e-9
+    if not ok.any():
+        return 0.0
+    return float(np.clip(1.0 - sse[ok] / sst[ok], 0.0, None).mean())
+
+
 def evaluate_source(row_text, ctx_img_emb, ctx_ids, ctx_attr, probe_emb, probe_ids,
                     probe_attr, id_list, enrol_rows, thr, ks, seed):
     """U-estimate + (all / same-look / changed-look) enrolment for one source.
@@ -72,6 +104,10 @@ def evaluate_source(row_text, ctx_img_emb, ctx_ids, ctx_attr, probe_emb, probe_i
            "i_ta_null": null.i_ta_given_y,
            "i_ta_debiased": max(est.i_ta_given_y - null.i_ta_given_y, 0.0)}
     res["u_debiased"] = est.i_ty - res["i_ta_debiased"]
+    res["leak_r2"] = heldout_leak_r2(row_text, ctx_attr, ctx_ids, seed=seed)
+    # both terms in [0, 1]: identity information as a fraction of its ceiling log J,
+    # leakage as held-out explained variance of the mutable attributes
+    res["u_norm"] = est.i_ty / float(np.log(len(id_list))) - res["leak_r2"]
 
     id_pos = {i: p for p, i in enumerate(id_list)}
     pid_pos = np.array([id_pos[int(i)] for i in probe_ids])
@@ -211,14 +247,24 @@ def run(args) -> dict:
         print(f"  look-distance median thresholds per repetition: {thr}")
 
         seed_res = {}
-        for src, cl in caps.items():
-            row_text = enc.encode_text(cl)
+        embs = {src: enc.encode_text(cl) for src, cl in caps.items()}
+        if "rich" in embs and frac < 0.5 and not args.keep_low_rich:
+            del embs["rich"]
+            print("  dropping 'rich' (coverage < 50%; it would duplicate 'attribute')")
+        # embedding-space leakage dose: interpolate attribute-caption and pooled-caption
+        # embeddings. w=0 is the clean pooled caption, w=1 the pure attribute caption.
+        def _l2(x):
+            return x / np.linalg.norm(x, axis=1, keepdims=True)
+        for w in (0.25, 0.5, 0.75):
+            embs[f"mix_w{int(round(100 * w))}"] = _l2(
+                w * embs["attribute"] + (1 - w) * embs["generated_pooled"])
+        for src, row_text in embs.items():
             seed_res[src] = evaluate_source(row_text, ctx_emb, ctx_ids, ctx_attr, probe_emb,
                                             probe_ids, probe_attr, ids, enrol_rows, thr,
                                             args.ks, seed)
             m = seed_res[src]
             print(f"  {src:>17}  U={m['u']:+.3f} (i_ty={m['i_ty']:.3f} leak={m['i_ta_given_y']:.3f} "
-                  f"null={m['i_ta_null']:.3f})  AUC all/same/changed="
+                  f"null={m['i_ta_null']:.3f} R2={m['leak_r2']:.3f})  AUC all/same/changed="
                   f"{m['AUC']:.3f}/{m['AUC_same']:.3f}/{m['AUC_changed']:.3f}", flush=True)
         per_seed.append(seed_res)
         if not examples:
@@ -226,7 +272,7 @@ def run(args) -> dict:
                 examples[str(i)] = {src: [cl[j] for j in rows_of[i][:3]] for src, cl in caps.items()}
 
     sources = list(per_seed[0])
-    keys = ["u", "i_ty", "i_ta_given_y", "i_ta_null", "u_debiased", "AUC", "EER",
+    keys = ["u", "i_ty", "i_ta_given_y", "i_ta_null", "u_debiased", "leak_r2", "u_norm", "AUC", "EER",
             "AUC_same", "AUC_changed", "EER_same", "EER_changed", "AUC_drop"]
     summary = {s: {k: (float(np.mean([p[s][k] for p in per_seed])),
                        float(np.std([p[s][k] for p in per_seed], ddof=1)) if len(per_seed) > 1 else 0.0)
@@ -242,13 +288,23 @@ def run(args) -> dict:
         "pearson_U_vs_AUCchanged": pearson(col("u"), col("AUC_changed")),
         "pearson_Ity_vs_AUCchanged": pearson(col("i_ty"), col("AUC_changed")),
         "spearman_leak_vs_AUCdrop": spearman(col("i_ta_given_y"), col("AUC_drop")),
+        "spearman_leakR2_vs_AUCdrop": spearman(col("leak_r2"), col("AUC_drop")),
+        "spearman_leakR2_vs_AUCchanged": spearman(col("leak_r2"), col("AUC_changed")),
+        "spearman_Unorm_vs_AUCchanged": spearman(col("u_norm"), col("AUC_changed")),
+        "pearson_Unorm_vs_AUCchanged": pearson(col("u_norm"), col("AUC_changed")),
     }
-    print("\n| source | U | I(T;Y) | I(T;A|Y) | null | AUC all | AUC same | AUC changed |"
-          "\n|---|---|---|---|---|---|---|---|")
+    # does the leakage add anything once I(T;Y) is accounted for? correlate leak_r2 with
+    # the residual of changed-look AUC after a linear fit on I(T;Y)
+    x, y = np.asarray(col("i_ty")), np.asarray(col("AUC_changed"))
+    resid = y - np.polyval(np.polyfit(x, y, 1), x)
+    corr["partial_spearman_leakR2_vs_AUCchanged_given_Ity"] = spearman(col("leak_r2"), list(resid))
+    corr["partial_pearson_leakR2_vs_AUCchanged_given_Ity"] = pearson(col("leak_r2"), list(resid))
+    print("\n| source | U | I(T;Y) | I(T;A|Y) | null | R2 leak | U_norm | AUC all | AUC same | AUC changed |"
+          "\n|---|---|---|---|---|---|---|---|---|---|")
     for s, m in summary.items():
         print(f"| {s} | {m['u'][0]:+.3f} | {m['i_ty'][0]:.3f} | {m['i_ta_given_y'][0]:.3f} | "
-              f"{m['i_ta_null'][0]:.3f} | {m['AUC'][0]:.3f} | {m['AUC_same'][0]:.3f} | "
-              f"{m['AUC_changed'][0]:.3f} |")
+              f"{m['i_ta_null'][0]:.3f} | {m['leak_r2'][0]:.3f} | {m['u_norm'][0]:+.3f} | "
+              f"{m['AUC'][0]:.3f} | {m['AUC_same'][0]:.3f} | {m['AUC_changed'][0]:.3f} |")
     print("\ncorrelations over (source, seed) points:")
     for k, v in corr.items():
         print(f"  {k}: {v:+.3f}" if isinstance(v, float) else f"  {k}: {v}")
@@ -263,6 +319,8 @@ def main() -> None:
     ap.add_argument("--rich_captions", default=None)
     ap.add_argument("--no_restrict_to_rich", action="store_true",
                     help="do not restrict identities to those with free-text captions")
+    ap.add_argument("--keep_low_rich", action="store_true",
+                    help="keep the 'rich' source even when its coverage is < 50%")
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     ap.add_argument("--min_imgs", type=int, default=6)
     ap.add_argument("--max_ids", type=int, default=300)

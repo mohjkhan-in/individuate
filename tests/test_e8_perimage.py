@@ -75,7 +75,24 @@ def test_rich_lookup_full_path_keys():
     assert lk("C:\\d\\n000001\\0001_01.jpg") == "A"               # windows separators
 
 
+def test_heldout_leak_r2():
+    from run_e8_perimage import heldout_leak_r2
+    rng = np.random.default_rng(3)
+    n_id, n, d, k = 60, 8, 32, 5
+    ids = np.repeat(np.arange(n_id), n)
+    z = rng.normal(size=(n_id, d))
+    a = (rng.random((len(ids), k)) < 0.5).astype(float)
+    w = rng.normal(size=(k, d))
+    ident = _l2(z[ids])
+    leaky = _l2(z[ids] + 2.0 * a @ w)
+    assert heldout_leak_r2(ident, a, ids) < 0.05          # constant per identity -> ~0
+    assert heldout_leak_r2(leaky, a, ids) > 0.5           # attribute info recoverable
+    shuf = _permute_within_identity(a, ids, rng)
+    assert heldout_leak_r2(leaky, shuf, ids) < 0.1        # null ~ 0 (no in-sample bias)
+
+
 if __name__ == "__main__":
+    test_heldout_leak_r2()
     test_rich_lookup_full_path_keys()
     test_perimage_leak_and_changed_look()
     test_permute_within_identity_preserves_per_identity_multiset()
