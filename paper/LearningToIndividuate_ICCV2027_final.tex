@@ -86,7 +86,7 @@ Prior evidence suggests that caption \emph{individuation}, rather than embedding
 \begin{itemize}\itemsep2pt
 \item \textbf{A measurable notion of caption individuation}: $\U(T)=I(T;Y)-I(T;A\mid Y)$, estimated from context data alone, with no gallery, probe, or matcher.
 \item \textbf{Theory of when descriptions can enrol}: an exact decomposition of $\U$, a Fano-type ceiling set by $I(T;Y)$, a look-dependence result showing that attribute information helps only when the probe repeats the enrolment appearance, and a collision ceiling.
-\item \textbf{Training-free prediction}: $\U$, measured before any biometric experiment, orders caption sources by zero-shot AUC in synthetic data, CelebA, and VGGFace2 (pooled Spearman $0.963$); on real data the leakage term is numerically zero, so this validates $I(T;Y)$ as the predictor.
+\item \textbf{Training-free prediction}: $\U$, measured before any biometric experiment, orders caption sources by zero-shot AUC in synthetic data, CelebA, and VGGFace2 (pooled Spearman $0.963$); on real data the leakage term is numerically zero for identity-constant captions, and a per-image study (Sec.~\ref{sec:perimage}) shows that detectable leakage does not predict enrolment beyond $I(T;Y)$, so the validated predictor is $I(T;Y)$.
 \item \textbf{\method{}}: to our knowledge, the first caption generator trained directly on an identity-information objective with a conditional attribute-leakage penalty, grounding and safety shaping, and no external VLM at deployment.
 \item \textbf{Evidence under stress}: disjoint-probe gains on CelebA and VGGFace2 over attribute, discriminative, and BLIP captions, and an attribute-cohort collision test, a full-gallery (8,631-identity) VGGFace2 scale-up, and a caption audit with a label-permutation control that returns AUC to chance.
 \end{itemize}
@@ -406,6 +406,30 @@ CelebA & Discriminative & 0.311 & 0.736\\
 \label{tab:predict}
 \end{table}
 
+\subsection{Per-image captions: what the leakage term does and does not predict}
+\label{sec:perimage}
+The real-data results above use identity-constant captions, so they cannot exercise $I(T;A\mid Y)$. We therefore caption every context image separately (VGGFace2, 300 identities, 3000 context images, 1200 held-out probes, three seeds): attribute and discriminative captions are built from that image's own attributes, and \method{} is run on a single-image embedding (\emph{per-image}) or on the identity-pooled context (\emph{pooled}, constant within an identity). Enrolment uses one enrolment image per identity (three draws averaged); probes are split at the median attribute Hamming distance (two) to that image into \emph{same-look} and \emph{changed-look}. As a controlled intervention, \emph{pooled+attr} appends the image's own attribute phrases to the pooled caption, which leaves identity information essentially unchanged but injects attribute information. Leakage is estimated with the CLUB bound; the null column repeats the estimator with attributes shuffled within identity.
+
+\begin{table}[t]
+\centering\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Source & $I(T;Y)$ & $I(T;A|Y)$ & null & AUC & same & chg. & drop\\
+\midrule
+Attribute & 0.39 & 12.3 & 1.4 & 0.729 & 0.745 & 0.710 & 0.035\\
+Discrim. & 0.26 & 10.2 & 0.9 & 0.708 & 0.719 & 0.691 & 0.028\\
+\method{} img & 0.72 & 3.2 & 2.9 & 0.820 & 0.825 & 0.813 & 0.012\\
+\method{} pool & 0.81 & 0.0 & 0.0 & \textbf{0.849} & \textbf{0.850} & \textbf{0.847} & \textbf{0.003}\\
+Pool+attr & 0.81 & 13.7 & 1.0 & 0.850 & 0.855 & 0.843 & 0.012\\
+\bottomrule
+\end{tabular}
+\caption{Per-image captions on VGGFace2 (mean of three seeds; leakage in nats). ``Drop'' is same-look minus changed-look AUC (chg.\ = changed-look); \method{} img/pool = per-image/pooled context; Pool+attr = pooled caption plus the image's attribute phrases. A free-text VLM row is omitted because only $7$--$9\%$ of context images had a VLM caption.}
+\label{tab:perimage}
+\end{table}
+
+Three findings follow (Table~\ref{tab:perimage}). First, the ordering of sources by leakage matches the ordering by look-sensitivity (attribute, discriminative, per-image, pooled), and the per-image generator is more look-sensitive and less identifying than the pooled one ($0.820$ versus $0.849$ AUC), which supports conditioning the generator on the pooled context. Second, almost all of the per-image generator's leakage lies at the estimator's null floor ($3.2$ versus $2.9$ nats), so absolute leakage values are not interpretable and $\U$ is not a calibrated difference: the CLUB term lives on a different scale from the InfoNCE term. Third, and negatively, the leakage term does not predict enrolment beyond $I(T;Y)$. Pooled+attr carries $13.7$ nats of detectable leakage, giving $\U\approx-12.9$, yet its AUC ($0.850$) is indistinguishable from the pooled caption ($0.849$); only a small look-sensitivity increase ($0.012$ versus $0.003$) appears. Over the $18$ (source, seed) points, Spearman correlation of changed-look AUC is $0.96$ with $I(T;Y)$ alone but only $0.17$ with full $\U$. We conclude that, in this protocol, $I(T;Y)$ is the useful predictor and $I(T;A\mid Y)$ measures how much mutable-attribute content a caption carries, which matters for the theory's look-dependence regime but is not by itself a predictor of enrolment accuracy.
+
 \subsection{Attribute-collision test}
 We restrict impostors to identities with a modal attribute profile within Hamming distance two of the probe's profile. Attribute captions collapse toward chance, BLIP captions lose margin, and \method{} retains the lowest collision EER in both datasets.
 
@@ -489,7 +513,7 @@ $\lambda=1.5$ & 27.20 & 0.801 & 2.46\\
 \end{table}
 
 \section{Limitations and Future Work}
-Neural mutual-information estimates are biased and dataset-dependent; $\U$ should be used comparatively rather than as an absolute score. A formal human study of fluency, fidelity, and safety is not complete. The generator is trained with identity-context imagery, although deployment needs no such gallery. The method needs stress-testing against demographic imbalance and cross-domain distribution shift.
+Neural mutual-information estimates are biased and dataset-dependent; $\U$ should be used comparatively rather than as an absolute score. The leakage term, in particular, sits on a different scale from the identity term, is dominated by an estimator floor, and did not improve enrolment prediction beyond $I(T;Y)$ in our per-image study; a calibrated or normalised leakage measure is future work. A formal human study of fluency, fidelity, and safety is not complete. The generator is trained with identity-context imagery, although deployment needs no such gallery. The method needs stress-testing against demographic imbalance and cross-domain distribution shift.
 
 The proposed affine invariance-law derivation and sparse-imagery threshold remain hypotheses until a nested caption-dose sweep and direct per-identity image-count study are completed. Existing real-data results do not establish a universal invariance law or calibrated $\U$--AUC predictor. Broader identification use carries surveillance and misuse risks; deployment requires governance, consent, and meaningful human review.
 
