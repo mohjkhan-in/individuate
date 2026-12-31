@@ -1,0 +1,491 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{times}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,shapes.geometric}
+
+\newcommand{\U}{\mathcal{U}}
+\newcommand{\method}{\textsc{IndividuateNet}}
+\newcommand{\std}[1]{\ensuremath{{\,\scriptstyle\pm#1}}}
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+% ---- TikZ styles for figures ----
+\tikzset{
+  blk/.style={draw=black!70, rounded corners=2pt, align=center, font=\scriptsize, minimum height=0.9cm, inner sep=3pt, fill=white},
+  frz/.style={blk, fill=blue!8},
+  trn/.style={blk, fill=orange!18, very thick, draw=orange!70!black},
+  rwd/.style={blk, fill=green!10},
+  pen/.style={blk, fill=red!8},
+  flow/.style={-{Stealth[length=4pt]}, thick, draw=black!75},
+  upd/.style={-{Stealth[length=4pt]}, thick, dashed, draw=orange!70!black},
+}
+
+\title{\textbf{Learning to Individuate: Information-Maximising Caption\\Generation for Zero-Shot Face Enrolment}}
+\author{Anonymous Author(s)\\Paper ID ----}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Natural-language descriptions can enrol previously unseen identities in a shared face--text representation, but effectiveness varies strongly. Attribute lists describe appearance shared by many people, whereas individuating descriptions carry identity-specific, visually grounded facial structure. We formalise this distinction with $\U(T)=I(T;Y)-I(T;A\mid Y)$, where $Y$ is identity and $A$ denotes mutable attributes. The measure can be estimated from an image--caption--identity corpus before biometric training. We introduce \method{}, a caption generator that optimises this quantity while penalising attribute leakage and reward-hacking. We prove that identity information upper-bounds achievable open-set enrolment, and that mutable-attribute information can help only when the probe repeats the enrolment appearance. In controlled synthetic experiments, enrolment rises monotonically: attribute-only $0.497$, discriminative $0.725$, rich $0.882$, and generated $0.914$ AUC. On CelebA and VGGFace2, generated captions outperform attribute and discriminative baselines under disjoint-probe protocols. Measured $\U$, which on real data reduces to its identity term $I(T;Y)$ because captions are constant within an identity, ranks downstream AUC consistently across sources and datasets (pooled Spearman $0.963$). An attribute-collision test shows that the gain remains when impostors share the coarse attribute profile. These results support caption individuation as a measurable, optimisable form of biometric supervision.
+\end{abstract}
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[x=1cm,y=1cm]
+% ---- row 1: generation pipeline ----
+\node[blk, minimum width=2.1cm] (img) at (0,0) {Face images of\\identity $y$\\$\{I_1,\dots,I_k\}$};
+\node[frz, minimum width=2.0cm] (encI) at (3.0,0) {Frozen image\\encoder $e_I$\\(OpenCLIP)};
+\node[blk, minimum width=1.5cm] (ctx) at (5.5,0) {pooled\\context $c$};
+\node[trn, minimum width=3.0cm] (gen) at (8.5,0) {\textbf{Caption generator}\\$q_\phi(T\mid c)$\\GPT-2 + learned prefix};
+\node[blk, minimum width=3.6cm] (cap) at (12.3,0) {Caption $T$\\[-1pt]\itshape ``oval face, thick dark\\eyebrows, light stubble, \dots''};
+\node[frz, minimum width=2.0cm] (encT) at (15.6,0) {Frozen text\\encoder $e_T$\\$z_T=e_T(T)$};
+\draw[flow] (img) -- (encI);
+\draw[flow] (encI) -- (ctx);
+\draw[flow] (ctx) -- (gen);
+\draw[flow] (gen) -- (cap);
+\draw[flow] (cap) -- (encT);
+% ---- row 2: reward panel ----
+\node[rwd, minimum width=3.1cm, minimum height=1.3cm] (r1) at (5.4,-3.7) {\textbf{Identity term}\\$\hat I(T;Y)$ (InfoNCE)\\labels $Y$};
+\node[pen, minimum width=3.1cm, minimum height=1.3cm] (r2) at (8.8,-3.7) {\textbf{Leakage penalty}\\$-\lambda\,\hat I(T;A\mid Y)$ (CLUB)\\labels $A$ (training only)};
+\node[rwd, minimum width=3.1cm, minimum height=1.3cm] (r3) at (12.2,-3.7) {\textbf{Shaping} $\mathcal R_{\mathrm{shape}}$\\grounding $+$ facial vocabulary\\$-$ entities, off-topic, repeats};
+\node[pen, minimum width=2.6cm, minimum height=1.3cm] (r4) at (15.4,-3.7) {\textbf{Fluency}\\$-\beta D_{\mathrm{KL}}(q_\phi\|q_{\mathrm{base}})$};
+\begin{scope}[on background layer]
+\node[draw=black!50, dashed, rounded corners=4pt, fill=black!3, inner sep=7pt, fit=(r1)(r2)(r3)(r4), label={[font=\scriptsize\bfseries, anchor=south west]north west:Reward $R(T)$}] (panel) {};
+\end{scope}
+\draw[flow] (encT.south) -- (encT.south |- panel.north);
+\draw[flow] (cap.south) -- (cap.south |- panel.north);
+\node[trn, minimum width=2.4cm] (pg) at (2.4,-3.7) {Policy gradient\\$\nabla_\phi J$ (REINFORCE)};
+\draw[flow] (panel.west) -- (pg.east);
+\draw[upd] (pg.north) -- (2.4,-1.6) -- (8.5,-1.6) -- (gen.south);
+\node[font=\scriptsize\itshape, text=orange!60!black, anchor=south west] at (3.0,-1.6) {update $\phi$ (only trainable block)};
+\end{tikzpicture}}
+\caption{\textbf{\method{} overview.} Images of an identity are encoded by a frozen image encoder and pooled into a context vector that conditions a caption generator (orange: trained; blue: frozen). The embedded caption is scored by an information-theoretic reward: identity information $\hat I(T;Y)$ minus attribute leakage $\hat I(T;A\mid Y)$, together with grounding/safety shaping and a KL fluency term. A baseline-corrected policy gradient updates only the generator. At deployment the generator alone produces the enrolment text.}
+\label{fig:overview}
+\end{figure*}
+
+\section{Introduction}
+Face recognition normally requires reference photographs. A growing body of work aligns face images with natural-language descriptions in a shared embedding space, allowing a written description to act as a biometric template for a previously unseen identity \cite{semanticbio,clip,farl}. Attribute descriptions such as ``young woman, brown hair, glasses'' name appearance shared by many identities. In contrast, descriptions containing stable, distinctive facial structure are more likely to preserve identity under changed appearance.
+
+Prior evidence suggests that caption \emph{individuation}, rather than embedding-side invariance alone, explains much of the change in text-only verification. Yet individuation has remained an intuitive or post hoc property: no quantity ranks captions before a full biometric experiment, and external VLM prompts are the usual source of richer descriptions. We address (i) how individuation is defined and estimated, (ii) whether it predicts enrolment without training or probing a matcher, and (iii) whether a generator can optimise it without an external VLM at deployment.
+
+\noindent\textbf{Key idea.} A description enrols an unseen identity to the extent that it carries information about \emph{who} the person is, and it is brittle to the extent that it carries information about \emph{how} the person happened to look in a photograph. $\U$ turns this trade-off into one measurable quantity; our theory shows what each term bounds, and the generator optimises it directly instead of relying on a prompted VLM. Unlike discriminative captioning, which separates a caption from distractor images, individuation is defined at the identity level and penalises only information about appearance \emph{beyond} what identity already determines.
+
+\noindent\textbf{Contributions.}
+\begin{itemize}\itemsep2pt
+\item \textbf{A measurable notion of caption individuation}: $\U(T)=I(T;Y)-I(T;A\mid Y)$, estimated from context data alone, with no gallery, probe, or matcher.
+\item \textbf{Theory of when descriptions can enrol}: an exact decomposition of $\U$, a Fano-type ceiling set by $I(T;Y)$, a look-dependence result showing that attribute information helps only when the probe repeats the enrolment appearance, and a collision ceiling.
+\item \textbf{Training-free prediction}: $\U$, measured before any biometric experiment, orders caption sources by zero-shot AUC in synthetic data, CelebA, and VGGFace2 (pooled Spearman $0.963$); on real data the leakage term is numerically zero, so this validates $I(T;Y)$ as the predictor.
+\item \textbf{\method{}}: to our knowledge, the first caption generator trained directly on an identity-information objective with a conditional attribute-leakage penalty, grounding and safety shaping, and no external VLM at deployment.
+\item \textbf{Evidence under stress}: disjoint-probe gains on CelebA and VGGFace2 over attribute, discriminative, and BLIP captions, and an attribute-cohort collision test.
+\end{itemize}
+
+\section{Related Work}
+\noindent\textbf{Face--text representations and text-based retrieval.} CLIP \cite{clip} and FaRL \cite{farl} align faces or images with text, and SemanticBio \cite{semanticbio} uses descriptions as enrolment templates. Text-based person search \cite{cuhk} retrieves people from free-form descriptions. These works take the description as given, whether hand-written, attribute-derived, or prompted from a VLM, and study the encoder. We ask which description should be written, and provide a criterion that can be evaluated before any matcher is trained.
+
+\noindent\textbf{Discriminative and pragmatic captioning.} Context-aware, discriminability-trained, and listener-based captioners \cite{context,discap,pragmatic} produce captions that separate a target image from distractor images, usually with a retrieval or listener reward. We instead score a caption against \emph{identity}, pooled over many images of the same person, and explicitly subtract information about mutable appearance. Reinforcement-learning recipes for captioning and KL-regularised language-model fine-tuning \cite{scst,rlhf} supply our optimisation machinery; the objective and its analysis are new.
+
+\noindent\textbf{Mutual-information objectives and invariance.} The information bottleneck \cite{ib}, deep infomax \cite{dim}, InfoNCE \cite{infonce}, MINE \cite{mine}, and CLUB \cite{club} supply estimators, and adversarial training \cite{dann} removes nuisance information from continuous features. Our penalty is \emph{conditional} on identity, $I(T;A\mid Y)$, so attributes that identity already determines are not penalised, and it acts on discrete text through a policy gradient rather than on a feature vector.
+
+\section{Method}
+\subsection{Problem setup}
+Let $I$ be a face image, $T$ a natural-language description, $Y$ identity, and $A$ mutable attributes such as hair, makeup, expression, or eyewear. Encoders $e_I$ and $e_T$ produce unit vectors $z_I=e_I(I)$ and $z_T=e_T(T)$. Verification uses cosine similarity
+\begin{equation}
+s(T,I)=z_T^\top z_I,\qquad \text{accept if } s(T,I)\ge\tau,
+\label{eq:verify}
+\end{equation}
+with test identities disjoint from training identities. Figure~\ref{fig:deploy} shows the enrolment-and-verification flow.
+
+\begin{figure}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[blk, minimum width=2.0cm, fill=green!10] (txt) at (0,1.0) {\textbf{Enrolment text}\\$T$ (no photo)};
+\node[frz, minimum width=1.7cm] (eT) at (2.9,1.0) {text\\encoder $e_T$};
+\node[blk, minimum width=0.9cm] (zT) at (4.9,1.0) {$z_T$};
+\node[blk, minimum width=2.0cm, fill=yellow!15] (pr) at (0,-1.0) {\textbf{Probe image}\\$I$};
+\node[frz, minimum width=1.7cm] (eI) at (2.9,-1.0) {image\\encoder $e_I$};
+\node[blk, minimum width=0.9cm] (zI) at (4.9,-1.0) {$z_I$};
+\node[blk, minimum width=2.1cm, minimum height=1.2cm] (sc) at (7.4,0) {$s=z_T^\top z_I$\\$s\ge\tau$?};
+\node[blk, fill=green!15, minimum width=1.3cm] (acc) at (9.9,0.8) {same};
+\node[blk, fill=red!10, minimum width=1.3cm] (rej) at (9.9,-0.8) {different};
+\draw[flow] (txt)--(eT); \draw[flow] (eT)--(zT); \draw[flow] (zT.east)--(sc.north west);
+\draw[flow] (pr)--(eI); \draw[flow] (eI)--(zI); \draw[flow] (zI.east)--(sc.south west);
+\draw[flow] (sc.east)--(acc.west); \draw[flow] (sc.east)--(rej.west);
+\end{tikzpicture}}
+\caption{Deployment: a generated caption enrols an unseen identity. No gallery photo, external VLM, or identity label is needed at test time.}
+\label{fig:deploy}
+\end{figure}
+
+\subsection{Measuring individuation}
+We define
+\begin{equation}
+\U(T)=I(T;Y)-I(T;A\mid Y).
+\label{eq:U}
+\end{equation}
+The first term rewards identity-bearing content; the second penalises information about mutable appearance after identity is known. We estimate $I(T;Y)$ with identity-grouped InfoNCE and $I(T;A\mid Y)$ with a CLUB variational upper bound \cite{infonce,club,mine}. With $\bar z_y$ the normalised mean image embedding of identity $y$, temperature $\tau_0$, and batch size $B$,
+\begin{align}
+\hat I(T;Y)&=\mathbb{E}\!\left[\log\frac{\exp(z_{T_i}^{\top}\bar z_{y_i}/\tau_0)}{\frac1B\sum_{j=1}^{B}\exp(z_{T_i}^{\top}\bar z_{y_j}/\tau_0)}\right],\label{eq:infonce}\\
+\hat I_{\mathrm{CLUB}}(T;A\mid Y)&=\mathbb{E}_{p(t,a,y)}\!\left[\log q_\theta(a\mid t,y)\right]\nonumber\\
+&\quad-\mathbb{E}_{p(t,y)}\mathbb{E}_{p(a\mid y)}\!\left[\log q_\theta(a\mid t,y)\right],\label{eq:club}
+\end{align}
+where $q_\theta$ is a variational attribute predictor fitted on context data. Values are comparative rather than calibrated absolute mutual-information quantities.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\scriptsize]
+\begin{scope}
+\fill[blue!25,opacity=0.55] (0,0) circle (1.05);
+\fill[black!20,opacity=0.55] (1.45,0) circle (1.05);
+\fill[orange!35,opacity=0.55] (2.9,0) circle (1.05);
+\draw (0,0) circle (1.05); \draw (1.45,0) circle (1.05); \draw (2.9,0) circle (1.05);
+\end{scope}
+\node at (-0.45,0) {$Y$}; \node at (1.45,0.05) {$T$}; \node at (3.35,0) {$A$};
+\node[font=\tiny] at (-0.45,-0.45) {identity};
+\node[font=\tiny] at (1.45,-0.45) {caption};
+\node[font=\tiny,align=center] at (3.35,-0.5) {mutable\\attributes};
+\draw[-{Stealth[length=3pt]}, green!50!black, thick] (0.72,0.95) -- (0.72,1.55) node[above, text=green!40!black, align=center] {$+\,I(T;Y)$\\keep};
+\draw[-{Stealth[length=3pt]}, red!70!black, thick] (2.17,0.95) -- (2.17,1.55) node[above, text=red!60!black, align=center] {$-\,I(T;A\mid Y)$\\penalise};
+\end{tikzpicture}
+\caption{Information view of individuation. $\U(T)$ keeps the part of a caption that overlaps identity and subtracts the part that overlaps mutable appearance once identity is known.}
+\label{fig:venn}
+\end{figure}
+
+For each caption source, $\U$ is estimated on context data only. No gallery embedding, probe image, or verification label is used to fit the reported estimate.
+
+\subsection{Generating captions}
+\method{} (Fig.~\ref{fig:overview}) is a text generator $q_{\phi}(T\mid c)$ conditioned on pooled visual context $c=\mathrm{pool}\{e_I(I_k)\}$ through a learned prefix \cite{clipcap}; the encoders are frozen and the language model is GPT-2 \cite{gpt2}. It maximises
+\begin{equation}
+\begin{aligned}
+J(\phi)&=\mathbb{E}_{T\sim q_\phi}\!\big[R(T)\big],\\
+R(T)&=\hat I(T;Y)-\lambda\hat I(T;A\mid Y)\\
+&\quad-\beta\log\tfrac{q_{\phi}(T\mid c)}{q_{\mathrm{base}}(T)}+\mathcal R_{\mathrm{shape}}(T),
+\end{aligned}
+\label{eq:reward}
+\end{equation}
+where the KL term is a per-token sample estimate. Because $T$ is discrete, we use a policy gradient with a running baseline $b$:
+\begin{equation}
+\nabla_\phi J=\mathbb{E}\!\left[\big(R(T)-b\big)\,\nabla_\phi\log q_\phi(T\mid c)\right],
+\label{eq:pg}
+\end{equation}
+with advantages standardised within each batch. The model is first warm-started by supervised prefix tuning on attribute captions. Visual context is used during training; at deployment the policy needs no per-identity gallery or external VLM.
+
+The raw reward can be exploited by off-topic or fictional per-identity strings. We therefore add
+\begin{equation}
+\begin{aligned}
+\mathcal R_{\mathrm{shape}}(T)={}&w_g\,z_T^{\top}\bar z_y+w_f\min(|\mathcal F(T)|,8)\\
+&-w_n\,n_{\mathrm{ent}}(T)-w_o\,n_{\mathrm{off}}(T)-w_r\,\rho_{\mathrm{rep}}(T),
+\end{aligned}
+\label{eq:shape}
+\end{equation}
+where $z_T^\top\bar z_y$ is visual grounding to the identity's own images, $|\mathcal F(T)|$ counts distinct facial-vocabulary words, $n_{\mathrm{ent}}$ counts named entities and digits, $n_{\mathrm{off}}$ counts occupation, biography, and explicit words, and $\rho_{\mathrm{rep}}\in[0,1]$ is an $n$-gram repetition rate. We use $(w_g,w_f,w_n,w_o,w_r)=(0.7,0.5,0.3,0.5,0.5)$ and $\lambda=0.5$, plus a decode-time explicit-content filter. These terms trade raw AUC for human-plausible grounding.
+
+\subsection{Theoretical properties}
+\label{sec:theory}
+We collect properties of $\U$ that justify using it as a pre-training criterion. Logarithms are natural; $H(\cdot)$ is entropy.
+
+\noindent\textbf{Setting.} (A1)~Captions $T$ range over a finite set (token strings of bounded length), so $H(T)<\infty$. (A2)~\emph{Disjoint probes:} $T$ is generated from context images, and a probe image $X$ is independent of $T$ given identity, i.e.\ $T\!\to\! Y\!\to\! X$ is a Markov chain. (A3)~\emph{Open-set $M$-way enrolment:} identities $Y_1,\dots,Y_M$ are drawn i.i.d.\ from $p(y)$, captions $T_j\sim p(t\mid Y_j)$ are drawn independently, $J$ is uniform on $\{1,\dots,M\}$, and the probe is $X\sim p(x\mid Y_J)$. A matcher is any (possibly randomised) map $\hat J=\psi(X,T_1,\dots,T_M)$, with Rank-1 error $P_{\mathrm e}=\Pr[\hat J\neq J]$.
+
+\begin{proposition}[Decomposition]
+\label{prop:decomp}
+For any $T,Y,A$,
+\begin{equation}
+\U(T)=2\,I(T;Y)-I(T;A,Y).
+\label{eq:decomp}
+\end{equation}
+Moreover $\U(T)\le I(T;Y)$, with equality iff $T\perp A\mid Y$, and, under (A1), $-H(T)\le \U(T)\le H(T)$. For discrete $Y$, also $\U(T)\le H(Y)$, with equality iff $Y$ is a function of $T$ and $T\perp A\mid Y$; the bound is attained by $T=Y$.
+\end{proposition}
+\begin{proof}
+The chain rule gives $I(T;A,Y)=I(T;Y)+I(T;A\mid Y)$, so $I(T;A\mid Y)=I(T;A,Y)-I(T;Y)$; substituting into Eq.~\eqref{eq:U} gives Eq.~\eqref{eq:decomp}. Since $I(T;A\mid Y)\ge 0$ with equality iff $T\perp A\mid Y$, $\U(T)\le I(T;Y)$ with the stated equality case. Finally $0\le I(T;Y)\le H(T)$ and $0\le I(T;A\mid Y)\le I(T;A,Y)\le H(T)$ give the range. For discrete $Y$, $I(T;Y)\le H(Y)$ with equality iff $H(Y\mid T)=0$; combined with $\U\le I(T;Y)$ this gives the last claim, and $T=Y$ has $I(T;Y)=H(Y)$ and $I(T;A\mid Y)=0$.
+\end{proof}
+
+\begin{proposition}[Identity ceiling]
+\label{prop:fano}
+Under (A2)--(A3), every matcher satisfies
+\begin{equation}
+P_{\mathrm e}\;\ge\;1-\frac{I(T;Y)+\log 2}{\log M}.
+\label{eq:fano}
+\end{equation}
+\end{proposition}
+\begin{proof}
+Let $O=(X,T_1,\dots,T_M)$. Fano's inequality for the uniform $J$ gives $H(J\mid O)\le \log 2+P_{\mathrm e}\log M$, hence $P_{\mathrm e}\ge 1-\frac{I(J;O)+\log 2}{\log M}$ since $H(J\mid O)=\log M-I(J;O)$. It remains to show $I(J;O)\le I(T;Y)$, where $(T,Y)$ denotes a caption--identity pair.
+
+Because identities are i.i.d., the captions $T_{1:M}$ are i.i.d.\ $p(t)$ regardless of $J$, and the marginal law of $X$ does not depend on $J$. Thus $I(J;T_{1:M})=0$ and $I(J;X)=0$, so
+\[
+\begin{aligned}
+I(J;O)&=I(J;T_{1:M})+I(J;X\mid T_{1:M})\\
+&=I(J;X\mid T_{1:M})\le I(X;J,T_{1:M}),
+\end{aligned}
+\]
+where the last step is the chain rule $I(X;J,T_{1:M})=I(X;T_{1:M})+I(X;J\mid T_{1:M})$. Expanding the right-hand side the other way,
+\[
+\begin{aligned}
+I(X;J,T_{1:M})&=I(X;J)+I(X;T_J\mid J)\\
+&\quad+I(X;T_{\neg J}\mid J,T_J)=I(X;T_J\mid J),
+\end{aligned}
+\]
+because $I(X;J)=0$ and, given $J=j$, the captions $T_{\neg j}$ are independent of $(X,T_j)$. Given $J=j$, the pair $(X,T_j)$ has the same law for every $j$, so $I(X;T_J\mid J)=I(X;T)$. Under the Markov chain $T\!\to\!Y\!\to\!X$ of (A2), the data-processing inequality gives $I(X;T)\le I(T;Y)$.
+\end{proof}
+
+\begin{proposition}[Look dependence]
+\label{prop:look}
+Let $Z=(Y,A)$ be an identity with its appearance at enrolment. \emph{Same look:} gallery latents $Z_j$ are i.i.d., $T_j\sim p(t\mid Z_j)$, and the probe is $X\sim p(x\mid Z_J)$, so the probe repeats the enrolment appearance. Then every matcher satisfies
+\begin{equation}
+P_{\mathrm e}\;\ge\;1-\frac{2\,I(T;Y)-\U(T)+\log 2}{\log M}.
+\label{eq:look}
+\end{equation}
+\emph{Changed look:} if the probe's appearance $A'$ is independent of $(T,A)$ given $Y$, then $T\!\to\!Y\!\to\!X$ and the ceiling of Prop.~\ref{prop:fano} holds, which contains $I(T;Y)$ but no leakage term.
+\end{proposition}
+\begin{proof}
+Same look: the proof of Prop.~\ref{prop:fano} uses only that $(Z_j,T_j)$ are i.i.d.\ pairs, that $X$ depends on the gallery only through $Z_J$, and the chain $T\!\to\!Z\!\to\!X$. Replacing $Y$ by $Z$ throughout gives $P_{\mathrm e}\ge 1-\big(I(T;Z)+\log 2\big)/\log M$. By the chain rule and Eq.~\eqref{eq:decomp}, $I(T;Z)=I(T;Y)+I(T;A\mid Y)=2I(T;Y)-\U(T)$. Changed look: $A'$ is independent of $(T,A)$ given $Y$, so $X$ depends on $T$ only through $Y$, and (A2)--(A3) hold.
+\end{proof}
+
+The two ceilings differ by exactly $I(T;A\mid Y)=I(T;Y)-\U(T)$: leakage can raise accuracy only when the probe repeats the enrolment look, and never when the look changes. Maximising $\U$ therefore keeps the part of the ceiling that survives a change of appearance.
+
+\begin{corollary}[Leakage shrinks the ceiling]
+\label{cor:capacity}
+Under (A1)--(A3),
+\begin{equation}
+\begin{aligned}
+I(T;Y)&\le H(T)-I(T;A\mid Y),\\
+P_{\mathrm e}&\ge 1-\frac{\U(T)+H(T)+2\log 2}{2\log M}.
+\end{aligned}
+\label{eq:capacity}
+\end{equation}
+\end{corollary}
+\begin{proof}
+By the chain rule and (A1), $I(T;Y)+I(T;A\mid Y)=I(T;A,Y)\le H(T)$, which is the first claim. Eq.~\eqref{eq:decomp} gives $I(T;Y)=\tfrac12\big(\U(T)+I(T;A,Y)\big)\le\tfrac12\big(\U(T)+H(T)\big)$; insert this into Eq.~\eqref{eq:fano}.
+\end{proof}
+
+\begin{proposition}[Attribute-collision ceiling]
+\label{prop:collision}
+Let $\pi(Y)$ be the identity's modal attribute profile. In the collision protocol, a profile $a\sim p(\pi(Y))$ is drawn first and $Y_1,\dots,Y_M$ are i.i.d.\ from $p(y\mid\pi(Y)=a)$, so every gallery identity and the probe share the profile. Under (A2)--(A3) within each cohort, every matcher satisfies
+\begin{equation}
+\begin{aligned}
+P_{\mathrm e}^{\mathrm{coll}}&\ge1-\frac{I\big(T;Y\mid \pi(Y)\big)+\log 2}{\log M},\\
+I\big(T;Y\mid\pi(Y)\big)&=I(T;Y)-I\big(T;\pi(Y)\big).
+\end{aligned}
+\label{eq:collision}
+\end{equation}
+\end{proposition}
+\begin{proof}
+Conditioning on $\pi(Y)=a$ preserves (A2)--(A3) with prior $p(y\mid a)$, because $\pi(Y)$ is a function of $Y$ and the chain $T\!\to\!Y\!\to\!X$ is unaffected. Proposition~\ref{prop:fano} then gives $P_{\mathrm e}(a)\ge 1-\big(I(T;Y\mid\pi(Y)=a)+\log 2\big)/\log M$. Averaging over $a$ yields the first inequality. For the identity, $\pi(Y)$ is a function of $Y$, so $I(T;Y)=I(T;Y,\pi(Y))=I(T;\pi(Y))+I(T;Y\mid\pi(Y))$.
+\end{proof}
+
+\begin{corollary}[Attribute-only captions]
+\label{cor:attr}
+If $T=\varphi(A)$ for a deterministic $\varphi$ and $A\perp Y$, then $I(T;Y)=0$ and $\U(T)=-H(T)\le 0$; every matcher has $P_{\mathrm e}\ge 1-\log 2/\log M$. If instead $T$ depends on $Y$ only through $\pi(Y)$, then $I(T;Y\mid \pi(Y))=0$ and the same ceiling holds under attribute collision.
+\end{corollary}
+\begin{proof}
+$T=\varphi(A)$ and $A\perp Y$ imply $T\perp Y$, so $I(T;Y)=0$. Also $I(T;A\mid Y)=H(T\mid Y)-H(T\mid A,Y)=H(T)-0$, hence $\U(T)=-H(T)$. Apply Proposition~\ref{prop:fano} with $I(T;Y)=0$. For the second statement, $T\perp Y\mid\pi(Y)$ gives zero conditional information in Eq.~\eqref{eq:collision}.
+\end{proof}
+
+\begin{remark}
+The results are ceilings, not predictors: Fano bounds are loose, and the matcher in our experiments is a fixed cosine similarity rather than the Bayes decoder. They explain four observed behaviours: attribute-only captions sit at chance when attributes are identity-independent (Table~\ref{tab:synth}); real attribute-only captions score above chance (Tables~\ref{tab:celeba} and~\ref{tab:vgg}) because real attributes correlate with identity and the probe often repeats the enrolment look (Prop.~\ref{prop:look}); the ceiling falls one-for-one with leakage at fixed caption entropy (Cor.~\ref{cor:capacity}), motivating the $\lambda$ penalty; and attribute captions collapse under collision while captions with identity information beyond $\pi(Y)$ do not (Table~\ref{tab:collision}). Cohorts in Table~\ref{tab:collision} use a Hamming-distance-two profile ball rather than exact profile equality, so Eq.~\eqref{eq:collision} applies to them only approximately. Reported $\U$ values are estimates (an InfoNCE lower bound minus a CLUB upper bound), so Cor.~\ref{cor:capacity} should be read for the exact quantity, not plugged with estimates.
+\end{remark}
+
+\section{Experiments}
+\subsection{Synthetic validation}
+We generate shared attributes and identity-specific latent structure with controlled caption information. Attribute-only captions have no per-identity signal; discriminative and rich captions add successively stronger identity information. Table~\ref{tab:synth} reports three seeds.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Enrolment text & EER$\downarrow$ & AUC$\uparrow$ & Rank-1$\uparrow$\\
+\midrule
+Attribute-only & 50.23 & 0.497 & 0.004\\
+Discriminative & 33.80 & 0.725 & 0.036\\
+Rich & 19.92 & 0.882 & 0.143\\
+\method{} (ours) & \textbf{16.71} & \textbf{0.914} & \textbf{0.215}\\
+\bottomrule
+\end{tabular}
+\caption{Synthetic open-set enrolment. Mean over three seeds; AUC standard deviation below $0.01$.}
+\label{tab:synth}
+\end{table}
+
+\subsection{CelebA disjoint-probe enrolment}
+We split 300 identities for the text gallery and about $2{,}600$ probe images (roughly $2{,}560$--$2{,}600$ per seed) from identities not seen while generating captions. Attribute, discriminative, BLIP-rich \cite{blip}, and \method{} captions use the same OpenCLIP ViT-B/32 encoder.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Enrolment text & EER$\downarrow$ & AUC$\uparrow$ & Rank-1$\uparrow$\\
+\midrule
+Attribute-only & 30.37\std{0.44} & 0.774\std{0.007} & 4.99\std{0.53}\\
+Discriminative & 32.91\std{1.12} & 0.736\std{0.014} & 2.93\std{0.22}\\
+BLIP rich & 27.86\std{0.47} & 0.808\std{0.005} & 5.23\std{0.35}\\
+\method{} & \textbf{21.56}\std{0.58} & \textbf{0.866}\std{0.005} & 5.35\std{0.71}\\
+\bottomrule
+\end{tabular}
+\caption{CelebA held-out probes never used to produce the caption template. Mean $\pm$ std over three seeds.}
+\label{tab:celeba}
+\end{table}
+
+\subsection{VGGFace2 enrolment}
+We repeat the protocol with 300 identities, $1{,}200$ disjoint probes, and MAAD-Face attributes. Attribute captions carry some identity signal under same-look verification. BLIP captions contain frequent type-level and clothing/context language. \method{} improves over both baselines.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Enrolment text & EER$\downarrow$ & AUC$\uparrow$ & Rank-1$\uparrow$\\
+\midrule
+Attribute-only & 31.83\std{0.41} & 0.759\std{0.002} & 3.33\std{0.27}\\
+Discriminative & 34.27\std{0.08} & 0.726\std{0.001} & 3.69\std{0.32}\\
+BLIP rich & 28.17\std{0.51} & 0.791\std{0.002} & 6.00\std{0.30}\\
+\method{} & \textbf{21.75}\std{0.47} & \textbf{0.858}\std{0.004} & \textbf{6.53}\std{0.70}\\
+\bottomrule
+\end{tabular}
+\caption{VGGFace2 held-out-probe results. Mean $\pm$ std over three seeds.}
+\label{tab:vgg}
+\end{table}
+
+\paragraph{Full-gallery scale-up.} To check that the gain does not depend on the 300-identity gallery, we enrol all $8{,}631$ identities (probe set of $86{,}310$ images) with the same generator and encoder (Table~\ref{tab:vggfull}). The ordering is unchanged and \method{} keeps a $9$-point EER margin over attribute captions. Rank-1 is far below the 300-way numbers because chance is $0.012\%$; \method{} is still about $40\times$ chance and $2.7\times$ the attribute baseline. BLIP captions were not generated at this scale, so that row is omitted. The seeds change only the probe sampling over an almost fixed set, so the reported spread is small and should not be read as a confidence interval over generators.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Enrolment text & EER$\downarrow$ & AUC$\uparrow$ & Rank-1$\uparrow$\\
+\midrule
+Attribute-only & 32.62\std{0.02} & 0.747\std{0.000} & 0.17\std{0.01}\\
+Discriminative & 34.50\std{0.01} & 0.723\std{0.000} & 0.17\std{0.00}\\
+\method{} & \textbf{23.52}\std{0.05} & \textbf{0.845}\std{0.000} & \textbf{0.47}\std{0.02}\\
+\bottomrule
+\end{tabular}
+\caption{VGGFace2 with all $8{,}631$ identities enrolled and $86{,}310$ held-out probes (three probe-sampling seeds, one generator checkpoint).}
+\label{tab:vggfull}
+\end{table}
+
+\subsection{Training-free prediction}
+For each caption source and seed, we estimate $\U$ on context images only and compare it with zero-shot AUC on the disjoint-probe set. Within CelebA and VGGFace2, source ranking induced by $\U$ exactly matches measured AUC. Pooled over 24 observations, Spearman correlation is $0.963$ and Pearson correlation is $0.977$ (Fig.~\ref{fig:uauc}). Because every caption is constant within an identity, the estimated leakage term $I(T;A\mid Y)$ is numerically zero ($<10^{-11}$) for every source here, so these real-data $\U$ values reduce to $I(T;Y)$. The experiment therefore validates $I(T;Y)$ as a training-free predictor of enrolment; the leakage term is exercised by the synthetic study and the collision test, not by this correlation.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\columnwidth]{fig_u_auc.pdf}
+\caption{Training-free $\U$ versus measured zero-shot AUC for the four caption sources on each dataset (values from Table~\ref{tab:predict}).}
+\label{fig:uauc}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Dataset & Source & $\U$ & AUC\\
+\midrule
+VGGFace2 & Discriminative & 0.298 & 0.726\\
+         & Attribute & 0.462 & 0.759\\
+         & BLIP rich & 0.530 & 0.791\\
+         & \method{} & \textbf{0.861} & \textbf{0.858}\\
+\midrule
+CelebA & Discriminative & 0.311 & 0.736\\
+       & Attribute & 0.495 & 0.774\\
+       & BLIP rich & 0.526 & 0.808\\
+       & \method{} & \textbf{0.846} & \textbf{0.866}\\
+\bottomrule
+\end{tabular}
+\caption{Training-free $\U$ estimates versus measured enrolment AUC.}
+\label{tab:predict}
+\end{table}
+
+\subsection{Attribute-collision test}
+We restrict impostors to identities with a modal attribute profile within Hamming distance two of the probe's profile. Attribute captions collapse toward chance, BLIP captions lose margin, and \method{} retains the lowest collision EER in both datasets.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Dataset & Source & Random EER & Collision EER\\
+\midrule
+VGGFace2 & Attribute & 31.83 & 42.98\\
+         & Discriminative & 34.27 & 39.56\\
+         & BLIP rich & 28.17 & 39.24\\
+         & \method{} & \textbf{21.76} & \textbf{33.39}\\
+\midrule
+CelebA & Attribute & 30.63 & 43.17\\
+       & Discriminative & 32.38 & 44.30\\
+       & BLIP rich & 27.82 & 40.28\\
+       & \method{} & \textbf{22.50} & \textbf{34.29}\\
+\bottomrule
+\end{tabular}
+\caption{Attribute-cohort collision verification. Chance is EER $50\%$. Random EER is from the collision-test evaluation split and can differ slightly from Tables~\ref{tab:celeba} and~\ref{tab:vgg}.}
+\label{tab:collision}
+\end{table}
+
+\subsection{Reward ablation}
+Table~\ref{tab:ablation} is a single-seed CelebA ablation. Removing the attribute penalty raises AUC but allows attribute leakage. Removing grounding/safety terms raises AUC through confabulation. Removing the KL term produces disfluent text. Excessive attribute suppression collapses output to a generic template. The full model is selected as a grounded, safe operating point rather than by raw AUC alone (Fig.~\ref{fig:lambda}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.75\columnwidth]{fig3_lambda.pdf}
+\caption{Zero-shot AUC versus attribute-penalty weight $\lambda$ (CelebA, single seed). The circled point is the selected operating point.}
+\label{fig:lambda}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Variant & EER$\downarrow$ & AUC$\uparrow$ & Rank-1$\uparrow$\\
+\midrule
+Full, $\lambda=0.5$ & 21.59 & 0.866 & 5.34\\
+No attribute penalty & 20.17 & 0.884 & 10.25\\
+No grounding/safety & 19.41 & 0.879 & 8.05\\
+No fluency term & 25.00 & 0.829 & 3.90\\
+$\lambda=1.0$ & 25.43 & 0.826 & 3.14\\
+$\lambda=1.5$ & 27.20 & 0.801 & 2.46\\
+\bottomrule
+\end{tabular}
+\caption{CelebA reward ablation on the 300-identity, 1,180-probe protocol.}
+\label{tab:ablation}
+\end{table}
+
+\section{Limitations and Future Work}
+Neural mutual-information estimates are biased and dataset-dependent; $\U$ should be used comparatively rather than as an absolute score. A formal human study of fluency, fidelity, and safety is not complete. The generator is trained with identity-context imagery, although deployment needs no such gallery. The method needs stress-testing against demographic imbalance and cross-domain distribution shift.
+
+The proposed affine invariance-law derivation and sparse-imagery threshold remain hypotheses until a nested caption-dose sweep and direct per-identity image-count study are completed. Existing real-data results do not establish a universal invariance law or calibrated $\U$--AUC predictor. Broader identification use carries surveillance and misuse risks; deployment requires governance, consent, and meaningful human review.
+
+\section{Conclusion}
+We introduced a definition of caption individuation and a generator that optimises it. The measure separates identity-bearing from mutable-attribute information, predicts caption-source rankings on held-out real-data enrolment, and supports a grounded VLM-free captioning baseline. Across synthetic, CelebA, and VGGFace2 experiments, attribute-only descriptions remain weak, while identity-grounded generated descriptions improve verification and retain margin under attribute-collision tests.
+
+\begin{thebibliography}{9}\small
+\bibitem{semanticbio} Anonymous. SemanticBio: Grounding Face Biometrics in Natural Language for Zero-Shot Enrolment. Under review, 2026.
+\bibitem{clip} A. Radford et al. Learning Transferable Visual Models from Natural Language Supervision. ICML, 2021.
+\bibitem{farl} Y. Zheng et al. General Facial Representation Learning in a Visual-Linguistic Manner. CVPR, 2022.
+\bibitem{infonce} A. van den Oord et al. Representation Learning with Contrastive Predictive Coding. arXiv:1807.03748, 2018.
+\bibitem{club} P. Cheng et al. CLUB: A Contrastive Log-ratio Upper Bound of Mutual Information. ICML, 2020.
+\bibitem{mine} M. I. Belghazi et al. MINE: Mutual Information Neural Estimation. ICML, 2018.
+\bibitem{cuhk} S. Li et al. Person Search with Natural Language Description. CVPR, 2017.
+\bibitem{context} R. Vedantam et al. Context-Aware Captions from Context-Agnostic Supervision. CVPR, 2017.
+\bibitem{discap} R. Luo et al. Discriminability Objective for Training Descriptive Captions. CVPR, 2018.
+\bibitem{pragmatic} J. Andreas and D. Klein. Reasoning about Pragmatics with Neural Listeners and Speakers. EMNLP, 2016.
+\bibitem{scst} S. J. Rennie et al. Self-Critical Sequence Training for Image Captioning. CVPR, 2017.
+\bibitem{rlhf} D. M. Ziegler et al. Fine-Tuning Language Models from Human Preferences. arXiv:1909.08593, 2019.
+\bibitem{ib} N. Tishby, F. C. Pereira, and W. Bialek. The Information Bottleneck Method. arXiv:physics/0004057, 1999.
+\bibitem{dim} R. D. Hjelm et al. Learning Deep Representations by Mutual Information Estimation and Maximization. ICLR, 2019.
+\bibitem{dann} Y. Ganin et al. Domain-Adversarial Training of Neural Networks. JMLR, 2016.
+\bibitem{clipcap} R. Mokady, A. Hertz, and A. H. Bermano. ClipCap: CLIP Prefix for Image Captioning. arXiv:2111.09734, 2021.
+\bibitem{gpt2} A. Radford et al. Language Models are Unsupervised Multitask Learners. OpenAI technical report, 2019.
+\bibitem{blip} J. Li et al. BLIP: Bootstrapping Language-Image Pre-training for Unified Vision-Language Understanding and Generation. ICML, 2022.
+\end{thebibliography}
+\end{document}
