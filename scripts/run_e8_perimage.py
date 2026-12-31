@@ -257,12 +257,12 @@ def run(args) -> dict:
 
 
 def main() -> None:
-    ap.add_argument("--no_restrict_to_rich", action="store_true",
-                    help="do not restrict identities to those with free-text captions")
     ap = argparse.ArgumentParser(description="E8: per-image captions / full-U test.")
     ap.add_argument("--config", required=True)
     ap.add_argument("--generator_ckpt", required=True)
     ap.add_argument("--rich_captions", default=None)
+    ap.add_argument("--no_restrict_to_rich", action="store_true",
+                    help="do not restrict identities to those with free-text captions")
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     ap.add_argument("--min_imgs", type=int, default=6)
     ap.add_argument("--max_ids", type=int, default=300)
