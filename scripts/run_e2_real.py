@@ -102,6 +102,7 @@ def run(args) -> dict:
         for s in imgs[:n_probe]:
             probe_paths.append(s.image_path)
             probe_ids.append(i)
+    print(f"[e2] {len(ids)} identities; encoding {len(probe_paths)} probe images ...", flush=True)
     probe_emb = _encode_images(encoders, probe_paths, bs=args.batch_size)
     probe_ids = np.asarray(probe_ids)
 
@@ -112,6 +113,7 @@ def run(args) -> dict:
             ctx_rows_paths.append(s.image_path)
             ctx_rows_ids.append(i)
             ctx_rows_attr.append([int(s.attributes.get(k, 0)) for k in attr_keys])
+    print(f"[e2] encoding {len(ctx_rows_paths)} context images ...", flush=True)
     ctx_img_emb = _encode_images(encoders, ctx_rows_paths, bs=args.batch_size)
     ctx_ids_arr = np.asarray(ctx_rows_ids)
     ctx_attr_arr = np.asarray(ctx_rows_attr, dtype=np.float64)
@@ -123,11 +125,9 @@ def run(args) -> dict:
     gen_caps = None
     if args.generator_ckpt:
         from individuatenet.models.generator import generate_captions, load_generator
-        ctx_mean = np.stack([
-            _encode_images(encoders, [s.image_path for s in ctx_imgs[i]],
-                           bs=args.batch_size).mean(axis=0)
-            for i in ids
-        ])
+        # reuse the context embeddings already computed above (no second encode pass)
+        ctx_mean = np.stack([ctx_img_emb[ctx_ids_arr == i].mean(axis=0) for i in ids])
+        print("[e2] generating captions ...", flush=True)
         gmodel = load_generator(args.generator_ckpt, device=cfg.get("device", "cpu"))
         gcaps = generate_captions(gmodel, ctx_mean, device=cfg.get("device", "cpu"),
                                   max_new_tokens=cfg.generator.get("max_new_tokens", 40))
