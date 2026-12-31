@@ -99,9 +99,20 @@ class FrozenEncoders:
             self._model = model
             self._tokenizer = open_clip.get_tokenizer(self.backbone)
             self._preprocess = preprocess
-            self.dim = model.text_projection.shape[1]
             self._torch = torch
-        except Exception:  # noqa: BLE001 - any failure -> offline fallback
+            # dim via a probe forward: text_projection is a Parameter for CLIP but an
+            # nn.Linear (no .shape) for SigLIP-style towers.
+            with torch.no_grad():
+                self.dim = int(
+                    model.encode_text(self._tokenizer(["a face"]).to(self.device)).shape[-1]
+                )
+        except Exception as exc:  # noqa: BLE001 - any failure -> offline fallback
+            import warnings
+
+            warnings.warn(
+                f"open_clip load failed for {self.backbone}/{self.pretrained} ({exc!r}); "
+                "falling back to meaningless HASHING embeddings"
+            )
             self.offline = True
 
     # -- text -----------------------------------------------------------------

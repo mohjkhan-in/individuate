@@ -30,13 +30,53 @@ from individuatenet.utils import load_config
 from individuatenet.data.real import load_dataset
 
 
-def _load_captioner(model_name: str, device: str):
-    """Load a BLIP conditional-captioning model + processor (frozen, eval)."""
+CHAT_PROMPT = (
+    "Describe this person's face in one sentence, using only stable facial "
+    "features (face shape, eyes, nose, lips, eyebrows, hair, facial hair, skin tone, age). "
+    "Do not mention clothing, accessories, background, expression, or names."
+)
+DEFAULT_MODEL = {
+    "blip": "Salesforce/blip-image-captioning-large",
+    "chat": "Qwen/Qwen2-VL-2B-Instruct",
+}
+
+
+def _load_captioner(model_name: str, device: str, backend: str = "blip"):
+    """Load a frozen captioner + processor.
+
+    backend 'blip': BLIP conditional captioning (the original rich baseline).
+    backend 'chat': any instruction-tuned image-text-to-text VLM that ships a chat
+    template (Qwen2-VL, SmolVLM, ...), prompted to describe stable facial features.
+    """
+    if backend == "chat":
+        import torch
+        from transformers import AutoProcessor
+
+        try:
+            from transformers import AutoModelForImageTextToText as _Auto
+        except ImportError:  # older transformers
+            from transformers import AutoModelForVision2Seq as _Auto
+        dtype = torch.float16 if str(device).startswith("cuda") else torch.float32
+        proc = AutoProcessor.from_pretrained(model_name)
+        proc.tokenizer.padding_side = "left"  # decoder-only batch generation
+        model = _Auto.from_pretrained(model_name, torch_dtype=dtype).to(device).eval()
+        return proc, model
     from transformers import BlipForConditionalGeneration, BlipProcessor
 
     proc = BlipProcessor.from_pretrained(model_name)
     model = BlipForConditionalGeneration.from_pretrained(model_name).to(device).eval()
     return proc, model
+
+
+def _caption_chat(proc, model, images, prompt, max_new_tokens, device):
+    msgs = [{"role": "user",
+             "content": [{"type": "image"}, {"type": "text", "text": prompt}]}]
+    text = proc.apply_chat_template(msgs, add_generation_prompt=True)
+    inputs = proc(text=[text] * len(images), images=images,
+                  return_tensors="pt", padding=True).to(device)
+    gen = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+    gen = gen[:, inputs["input_ids"].shape[1]:]  # drop the prompt tokens
+    return proc.batch_decode(gen, skip_special_tokens=True)
 
 
 def main() -> None:
@@ -45,10 +85,14 @@ def main() -> None:
     )
     ap.add_argument("--config", required=True)
     ap.add_argument("--out", default="results/rich_captions.json")
-    ap.add_argument("--model", default="Salesforce/blip-image-captioning-large",
-                    help="HF image-captioning model id (BLIP conditional)")
-    ap.add_argument("--prompt", default="a photo of the face of",
-                    help="conditional caption prefix; '' for unconditional captioning")
+    ap.add_argument("--backend", choices=["blip", "chat"], default="blip",
+                    help="blip = BLIP conditional captioner; chat = instruction-tuned VLM "
+                         "(e.g. Qwen/Qwen2-VL-2B-Instruct) prompted for stable facial features")
+    ap.add_argument("--model", default=None,
+                    help="HF model id (default depends on --backend)")
+    ap.add_argument("--prompt", default=None,
+                    help="blip: conditional caption prefix ('' = unconditional); "
+                         "chat: the instruction (default: stable-facial-features prompt)")
     ap.add_argument("--min_imgs", type=int, default=6,
                     help="only caption identities with at least this many images")
     ap.add_argument("--max_ids", type=int, default=0, help="cap identities (0 = all)")
@@ -62,6 +106,11 @@ def main() -> None:
 
     import torch
     from PIL import Image
+
+    if args.model is None:
+        args.model = DEFAULT_MODEL[args.backend]
+    if args.prompt is None:
+        args.prompt = CHAT_PROMPT if args.backend == "chat" else "a photo of the face of"
 
     cfg = load_config(args.config)
     device = args.device or cfg.get(
@@ -91,7 +140,7 @@ def main() -> None:
         paths = [p for p in paths if p not in caps]
         print(f"[caption_vlm] resuming: {len(caps)} cached, {len(paths)} remaining")
 
-    proc, model = _load_captioner(args.model, device)
+    proc, model = _load_captioner(args.model, device, args.backend)
 
     def _flush():
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -101,11 +150,15 @@ def main() -> None:
         for b in range(0, len(paths), args.batch_size):
             batch = paths[b : b + args.batch_size]
             images = [Image.open(p).convert("RGB") for p in batch]
-            texts = [args.prompt] * len(images) if args.prompt else None
-            inputs = proc(images=images, text=texts,
-                          return_tensors="pt", padding=True).to(device)
-            gen = model.generate(**inputs, max_new_tokens=args.max_new_tokens)
-            decoded = proc.batch_decode(gen, skip_special_tokens=True)
+            if args.backend == "chat":
+                decoded = _caption_chat(proc, model, images, args.prompt,
+                                        args.max_new_tokens, device)
+            else:
+                texts = [args.prompt] * len(images) if args.prompt else None
+                inputs = proc(images=images, text=texts,
+                              return_tensors="pt", padding=True).to(device)
+                gen = model.generate(**inputs, max_new_tokens=args.max_new_tokens)
+                decoded = proc.batch_decode(gen, skip_special_tokens=True)
             for p, c in zip(batch, decoded):
                 caps[p] = c.strip()
             if (b // args.batch_size) % 20 == 0:
